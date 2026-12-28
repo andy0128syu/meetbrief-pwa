@@ -71,6 +71,73 @@ export function hasConfiguredAIKey(settings: AISettings): boolean {
   return Boolean(settings.openaiApiKey.trim() || settings.openaiBaseUrl.includes('localhost'))
 }
 
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite'
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-helium',
+]
+
+async function postGeminiGenerateContent(
+  apiKey: string,
+  preferredModel: string,
+  payload: Record<string, unknown>,
+  label: string
+): Promise<Response> {
+  const candidates = Array.from(
+    new Set([preferredModel || DEFAULT_GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS])
+  )
+  let lastRes: Response | null = null
+  let lastErrText = ''
+
+  for (const model of candidates) {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(payload),
+      }
+    )
+
+    if (res.ok) return res
+    lastRes = res
+    lastErrText = await res.text()
+    // Only auto-fallback if model is retired / not found (404)
+    if (res.status !== 404) break
+  }
+
+  const status = lastRes?.status ?? 0
+  const waitHint =
+    status === 401
+      ? '（提示：若是剛建立的 AQ. 新金鑰，Google 約需 1 分鐘啟用，請稍候再重試）'
+      : ''
+  throw new Error(`${label} (${status})${waitHint}：${lastErrText.slice(0, 260)}`)
+}
+
+export async function fetchAvailableGeminiModels(apiKey: string): Promise<string[]> {
+  const trimmed = apiKey.trim()
+  if (!trimmed) throw new Error('請先填入 Gemini API Key')
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+    headers: { 'x-goog-api-key': trimmed },
+  })
+  if (!res.ok) {
+    const errText = await res.text()
+    throw new Error(`無法取得模型清單 (${res.status})：${errText.slice(0, 180)}`)
+  }
+  const data = (await res.json()) as {
+    models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>
+  }
+  return (data.models || [])
+    .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+    .map((m) => (m.name || '').replace(/^models\//, ''))
+    .filter((id) => id.startsWith('gemini-') && !id.includes('tts') && !id.includes('embedding'))
+}
+
 async function callGeminiText(
   settings: AISettings,
   prompt: string,
@@ -78,8 +145,7 @@ async function callGeminiText(
 ): Promise<string> {
   const apiKey = settings.geminiApiKey.trim()
   if (!apiKey) throw new Error('尚未設定 Gemini API Key，請先至「設定與詞庫」填入。')
-  const model = settings.geminiModel || 'gemini-2.5-flash'
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
+  const model = settings.geminiModel || DEFAULT_GEMINI_MODEL
 
   const body: Record<string, unknown> = {
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -89,23 +155,7 @@ async function callGeminiText(
     },
   }
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify(body),
-  })
-
-  if (!res.ok) {
-    const errText = await res.text()
-    const waitHint =
-      res.status === 401
-        ? '（提示：若是剛建立的 AQ. 新金鑰，Google 約需 1 分鐘啟用，請稍候再重試）'
-        : ''
-    throw new Error(`Gemini API 呼叫失敗 (${res.status})${waitHint}：${errText.slice(0, 220)}`)
-  }
+  const res = await postGeminiGenerateContent(apiKey, model, body, 'Gemini API 呼叫失敗')
 
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
@@ -389,7 +439,7 @@ ${buildParticipantsPrompt(participants, expectedParticipantCount)}${buildGlossar
   if (settings.provider === 'gemini') {
     const apiKey = settings.geminiApiKey.trim()
     if (!apiKey) throw new Error('尚未設定 Gemini API Key，請先至「設定與詞庫」填入。')
-    const model = settings.geminiModel || 'gemini-2.5-flash'
+    const model = settings.geminiModel || DEFAULT_GEMINI_MODEL
 
     let audioPart: Record<string, unknown>
     let uploadedFileName: string | null = null
@@ -407,32 +457,18 @@ ${buildParticipantsPrompt(participants, expectedParticipantCount)}${buildGlossar
 
     try {
       onProgress?.('AI 正在轉譯逐字稿、辨識委員意見與生成回覆草稿...', 70)
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      const res = await postGeminiGenerateContent(
+        apiKey,
+        model,
         {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
+          contents: [{ role: 'user', parts: [audioPart, { text: analysisPrompt }] }],
+          generationConfig: {
+            temperature: 0.2,
+            responseMimeType: 'application/json',
           },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [audioPart, { text: analysisPrompt }] }],
-            generationConfig: {
-              temperature: 0.2,
-              responseMimeType: 'application/json',
-            },
-          }),
-        }
+        },
+        'Gemini 音訊轉譯失敗'
       )
-
-      if (!res.ok) {
-        const errText = await res.text()
-        const waitHint =
-          res.status === 401
-            ? '（提示：若是剛建立的 AQ. 新金鑰，Google 約需 1 分鐘啟用，請稍候再重試）'
-            : ''
-        throw new Error(`Gemini 音訊轉譯失敗 (${res.status})${waitHint}：${errText.slice(0, 220)}`)
-      }
 
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>

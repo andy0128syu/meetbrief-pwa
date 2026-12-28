@@ -61,6 +61,7 @@ export function AudioImportView({
   const [processingId, setProcessingId] = useState<string | null>(null)
   const [progressStage, setProgressStage] = useState('')
   const [progressPercent, setProgressPercent] = useState(0)
+  const [lastError, setLastError] = useState<string | null>(null)
 
   const participants =
     meeting.participants && meeting.participants.length > 0
@@ -118,6 +119,7 @@ export function AudioImportView({
       return
     }
 
+    setLastError(null)
     setProcessingId(seg.id)
     setProgressStage('準備音訊檔案...')
     setProgressPercent(8)
@@ -180,7 +182,9 @@ export function AudioImportView({
         `轉譯完成！已新增 ${transcript.length} 段逐字稿與 ${questions.length} 項委員審查意見。`
       )
     } catch (err) {
-      onNotify(`音檔轉譯失敗：${err instanceof Error ? err.message : '未知錯誤'}`)
+      const msg = `音檔轉譯失敗：${err instanceof Error ? err.message : '未知錯誤'}`
+      setLastError(msg)
+      onNotify(msg)
     } finally {
       setProcessingId(null)
       setProgressStage('')
@@ -314,6 +318,20 @@ export function AudioImportView({
               <div className="progress-fill" style={{ width: `${progressPercent}%` }} />
             </div>
           </section>
+        )}
+
+        {lastError && (
+          <div className="notice-banner error" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+            <div style={{ wordBreak: 'break-word', flex: 1 }}>{lastError}</div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              style={{ color: 'var(--danger)' }}
+              onClick={() => setLastError(null)}
+            >
+              關閉
+            </button>
+          </div>
         )}
 
         <section className="surface-card">

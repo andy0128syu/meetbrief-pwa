@@ -28,7 +28,7 @@ export const db = new MeetBriefDB()
 export const DEFAULT_AI_SETTINGS: AISettings = {
   provider: 'gemini',
   geminiApiKey: '',
-  geminiModel: 'gemini-2.5-flash',
+  geminiModel: 'gemini-3.5-flash-lite',
   openaiApiKey: '',
   openaiBaseUrl: 'https://api.openai.com/v1',
   openaiModel: 'gpt-4o-mini',
@@ -39,6 +39,15 @@ export const DEFAULT_AI_SETTINGS: AISettings = {
 
 const SETTINGS_STORAGE_KEY = 'meetbrief_ai_settings_v1'
 const PRESETS_STORAGE_KEY = 'meetbrief_participant_presets_v1'
+
+const RETIRED_GEMINI_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-2.0-flash',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-3.5-flash',
+])
 
 export const DEFAULT_PARTICIPANTS: Participant[] = [
   { id: 'p-1', name: '主席／長官', role: '主席／長官', voiceHint: '負責開場主持與點名委員發言' },
@@ -87,7 +96,12 @@ export function loadAISettings(): AISettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY)
     if (!raw) return { ...DEFAULT_AI_SETTINGS }
-    return { ...DEFAULT_AI_SETTINGS, ...JSON.parse(raw) }
+    const merged = { ...DEFAULT_AI_SETTINGS, ...JSON.parse(raw) } as AISettings
+    if (!merged.geminiModel || RETIRED_GEMINI_MODELS.has(merged.geminiModel)) {
+      merged.geminiModel = DEFAULT_AI_SETTINGS.geminiModel
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(merged))
+    }
+    return merged
   } catch {
     return { ...DEFAULT_AI_SETTINGS }
   }

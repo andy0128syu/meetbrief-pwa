@@ -6,6 +6,7 @@ import {
   KeyRound,
   Loader2,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Trash2,
@@ -14,7 +15,7 @@ import {
 import { useRef, useState } from 'react'
 import { DEFAULT_GLOSSARY, db, saveAISettings } from '../db/database'
 import type { AIProvider, AISettings, GlossaryTerm, Meeting } from '../types/meeting'
-import { testAIConnection } from '../services/aiService'
+import { fetchAvailableGeminiModels, testAIConnection } from '../services/aiService'
 import { exportFullBackupJson } from '../services/exportService'
 import { generateId } from '../utils/format'
 
@@ -29,6 +30,13 @@ interface SettingsGlossaryViewProps {
   onNotify: (msg: string) => void
 }
 
+const DEFAULT_MODEL_OPTIONS = [
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite（推薦：免費額度高、長音檔高速轉譯）' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash（高精準度多模態語音與審查分析）' },
+  { id: 'gemini-helium', label: 'gemini-helium（最新旗艦推理：複雜政策與回覆草稿）' },
+  { id: 'gemini-3.6-flash', label: 'gemini-3.6-flash（穩定版多模態轉譯）' },
+]
+
 export function SettingsGlossaryView({
   settings,
   glossary,
@@ -40,6 +48,8 @@ export function SettingsGlossaryView({
   onNotify,
 }: SettingsGlossaryViewProps) {
   const [testing, setTesting] = useState(false)
+  const [loadingModels, setLoadingModels] = useState(false)
+  const [detectedModels, setDetectedModels] = useState<string[]>([])
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null)
   const [newTerm, setNewTerm] = useState('')
   const [newAliases, setNewAliases] = useState('')
@@ -67,6 +77,41 @@ export function SettingsGlossaryView({
       setTesting(false)
     }
   }
+
+  const handleDetectModels = async () => {
+    setLoadingModels(true)
+    try {
+      const list = await fetchAvailableGeminiModels(settings.geminiApiKey)
+      setDetectedModels(list)
+      if (list.length > 0 && !list.includes(settings.geminiModel)) {
+        const preferred =
+          list.find((m) => m.includes('3.5-flash-lite')) ||
+          list.find((m) => m.includes('flash')) ||
+          list[0]
+        updateSettings({ geminiModel: preferred })
+      }
+      onNotify(`已偵測到 ${list.length} 個此金鑰可用的 Gemini 模型！`)
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '偵測模型清單失敗')
+    } finally {
+      setLoadingModels(false)
+    }
+  }
+
+  const modelOptions = (() => {
+    const seen = new Set(DEFAULT_MODEL_OPTIONS.map((m) => m.id))
+    const merged = [...DEFAULT_MODEL_OPTIONS]
+    for (const id of detectedModels) {
+      if (!seen.has(id)) {
+        seen.add(id)
+        merged.push({ id, label: `${id}（帳號可用）` })
+      }
+    }
+    if (settings.geminiModel && !seen.has(settings.geminiModel)) {
+      merged.unshift({ id: settings.geminiModel, label: settings.geminiModel })
+    }
+    return merged
+  })()
 
   const handleAddTerm = async () => {
     const term = newTerm.trim()
@@ -131,16 +176,29 @@ export function SettingsGlossaryView({
                 金鑰僅儲存在你的瀏覽器本機，直接與官方 AI API 通訊，完全不經過第三方伺服器。不填金鑰仍可使用免費即時字幕、手動紀錄與 Word／Excel 匯出。
               </p>
             </div>
-            <button
-              id="btn-test-ai"
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={handleTest}
-              disabled={testing}
-            >
-              {testing ? <Loader2 size={14} className="spin" /> : <CheckCircle2 size={14} />}
-              測試連線
-            </button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {settings.provider === 'gemini' && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleDetectModels}
+                  disabled={loadingModels || !settings.geminiApiKey.trim()}
+                >
+                  {loadingModels ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
+                  偵測可用模型
+                </button>
+              )}
+              <button
+                id="btn-test-ai"
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handleTest}
+                disabled={testing}
+              >
+                {testing ? <Loader2 size={14} className="spin" /> : <CheckCircle2 size={14} />}
+                測試連線
+              </button>
+            </div>
           </div>
 
           <div className="notice-banner info" style={{ marginBottom: 16 }}>
@@ -167,14 +225,17 @@ export function SettingsGlossaryView({
             {settings.provider === 'gemini' ? (
               <>
                 <div className="field">
-                  <label htmlFor="gemini-model">Gemini 模型</label>
+                  <label htmlFor="gemini-model">Gemini 模型（遇到 404 會自動切換備援模型）</label>
                   <select
                     id="gemini-model"
                     value={settings.geminiModel}
                     onChange={(e) => updateSettings({ geminiModel: e.target.value })}
                   >
-                    <option value="gemini-2.5-flash">gemini-2.5-flash（推薦：速度快、長音檔高CP值）</option>
-                    <option value="gemini-2.5-pro">gemini-2.5-pro（複雜政策／深度審查回覆）</option>
+                    {modelOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div className="field full">
