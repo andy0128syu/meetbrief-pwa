@@ -184,7 +184,7 @@ export function SettingsGlossaryView({
                     type="password"
                     value={settings.geminiApiKey}
                     onChange={(e) => updateSettings({ geminiApiKey: e.target.value })}
-                    placeholder="貼上以 AIza 開頭的 Gemini API Key..."
+                    placeholder="貼上以 AQ. 或 AIza 開頭的 Gemini API Key..."
                     autoComplete="off"
                   />
                 </div>

@@ -79,7 +79,7 @@ async function callGeminiText(
   const apiKey = settings.geminiApiKey.trim()
   if (!apiKey) throw new Error('尚未設定 Gemini API Key，請先至「設定與詞庫」填入。')
   const model = settings.geminiModel || 'gemini-2.5-flash'
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
 
   const body: Record<string, unknown> = {
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -91,13 +91,20 @@ async function callGeminiText(
 
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
     body: JSON.stringify(body),
   })
 
   if (!res.ok) {
     const errText = await res.text()
-    throw new Error(`Gemini API 呼叫失敗 (${res.status})：${errText.slice(0, 260)}`)
+    const waitHint =
+      res.status === 401
+        ? '（提示：若是剛建立的 AQ. 新金鑰，Google 約需 1 分鐘啟用，請稍候再重試）'
+        : ''
+    throw new Error(`Gemini API 呼叫失敗 (${res.status})${waitHint}：${errText.slice(0, 220)}`)
   }
 
   const data = (await res.json()) as {
@@ -191,10 +198,11 @@ async function uploadToGeminiFilesAPI(
 ): Promise<{ uri: string; name: string }> {
   onProgress?.('建立大型音檔上傳通道（支援最高 2GB）...', 15)
   const startRes = await fetch(
-    `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`,
+    'https://generativelanguage.googleapis.com/upload/v1beta/files',
     {
       method: 'POST',
       headers: {
+        'x-goog-api-key': apiKey,
         'X-Goog-Upload-Protocol': 'resumable',
         'X-Goog-Upload-Command': 'start',
         'X-Goog-Upload-Header-Content-Length': String(file.size),
@@ -247,7 +255,8 @@ async function uploadToGeminiFilesAPI(
     onProgress?.('雲端 AI 正在解碼音訊軌...', Math.min(62, 45 + attempts))
     await new Promise((r) => setTimeout(r, 2000))
     const statusRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/${fileName}?key=${encodeURIComponent(apiKey)}`
+      `https://generativelanguage.googleapis.com/v1beta/${fileName}`,
+      { headers: { 'x-goog-api-key': apiKey } }
     )
     if (statusRes.ok) {
       const statusData = (await statusRes.json()) as { state?: string }
@@ -399,10 +408,13 @@ ${buildParticipantsPrompt(participants, expectedParticipantCount)}${buildGlossar
     try {
       onProgress?.('AI 正在轉譯逐字稿、辨識委員意見與生成回覆草稿...', 70)
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
           body: JSON.stringify({
             contents: [{ role: 'user', parts: [audioPart, { text: analysisPrompt }] }],
             generationConfig: {
@@ -415,7 +427,11 @@ ${buildParticipantsPrompt(participants, expectedParticipantCount)}${buildGlossar
 
       if (!res.ok) {
         const errText = await res.text()
-        throw new Error(`Gemini 音訊轉譯失敗 (${res.status})：${errText.slice(0, 260)}`)
+        const waitHint =
+          res.status === 401
+            ? '（提示：若是剛建立的 AQ. 新金鑰，Google 約需 1 分鐘啟用，請稍候再重試）'
+            : ''
+        throw new Error(`Gemini 音訊轉譯失敗 (${res.status})${waitHint}：${errText.slice(0, 220)}`)
       }
 
       const data = (await res.json()) as {
@@ -429,10 +445,10 @@ ${buildParticipantsPrompt(participants, expectedParticipantCount)}${buildGlossar
     } finally {
       // Best-effort cleanup of temporary uploaded file on Gemini
       if (uploadedFileName) {
-        fetch(
-          `https://generativelanguage.googleapis.com/v1beta/${uploadedFileName}?key=${encodeURIComponent(apiKey)}`,
-          { method: 'DELETE' }
-        ).catch(() => {})
+        fetch(`https://generativelanguage.googleapis.com/v1beta/${uploadedFileName}`, {
+          method: 'DELETE',
+          headers: { 'x-goog-api-key': apiKey },
+        }).catch(() => {})
       }
     }
   } else {

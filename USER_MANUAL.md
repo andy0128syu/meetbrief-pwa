@@ -40,7 +40,7 @@ flowchart LR
 
 ### 步驟 1：免費取得個人 Google Gemini API Key
 1. 前往 Google AI Studio：`https://aistudio.google.com/apikey`（使用個人 Google 帳號登入）。
-2. 點擊 **「Create API key」** 產生一組以 `AIza` 開頭的金鑰並複製。
+2. 點擊 **「Create API key」** 產生一組以 **`AQ.`**（2026 新版 Auth Key）或 `AIza` 開頭的金鑰，點選 **「Copy key」** 複製。
 
 ### 步驟 2：填入並測試連線
 1. 開啟議錄助手，切換至 **「設定與詞庫」** 分頁（手機版為底部「**設定詞庫**」）。
