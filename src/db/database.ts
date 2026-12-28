@@ -4,6 +4,8 @@ import type {
   AudioSegmentRecord,
   GlossaryTerm,
   Meeting,
+  Participant,
+  ParticipantPreset,
 } from '../types/meeting'
 
 class MeetBriefDB extends Dexie {
@@ -36,6 +38,50 @@ export const DEFAULT_AI_SETTINGS: AISettings = {
 }
 
 const SETTINGS_STORAGE_KEY = 'meetbrief_ai_settings_v1'
+const PRESETS_STORAGE_KEY = 'meetbrief_participant_presets_v1'
+
+export const DEFAULT_PARTICIPANTS: Participant[] = [
+  { id: 'p-1', name: '主席／長官', role: '主席／長官', voiceHint: '負責開場主持與點名委員發言' },
+  { id: 'p-2', name: '審查委員 A', role: '審查委員', voiceHint: '男聲，逐點提出計畫書與數據意見' },
+  { id: 'p-3', name: '審查委員 B', role: '審查委員', voiceHint: '女聲，關注法規或環境規劃' },
+  { id: 'p-4', name: '我方主答', role: '我方團隊', voiceHint: '簡報與統一回覆委員提問' },
+  { id: 'p-5', name: '專案同事（旁白）', role: '團隊旁白', voiceHint: '靠近麥克風低聲討論或補充線索' },
+]
+
+export const DEFAULT_PARTICIPANT_PRESETS: ParticipantPreset[] = [
+  {
+    id: 'preset-review',
+    name: '公部門審查會議（標準 5 人）',
+    expectedCount: 5,
+    participants: DEFAULT_PARTICIPANTS,
+  },
+  {
+    id: 'preset-internal',
+    name: '內部工作／副總討論（4 人）',
+    expectedCount: 4,
+    participants: [
+      { id: 'pi-1', name: '副總／主管', role: '主席／長官', voiceHint: '男聲，主導方向與期程要求' },
+      { id: 'pi-2', name: '計畫主持人', role: '我方團隊', voiceHint: '報告進度與技術問題' },
+      { id: 'pi-3', name: '交通模型組', role: '我方團隊', voiceHint: '說明 OD表、指派與數據分析' },
+      { id: 'pi-4', name: '報告彙整組', role: '團隊旁白', voiceHint: '靠近麥克風記錄待辦與頁碼' },
+    ],
+  },
+]
+
+export function loadParticipantPresets(): ParticipantPreset[] {
+  try {
+    const raw = localStorage.getItem(PRESETS_STORAGE_KEY)
+    if (!raw) return DEFAULT_PARTICIPANT_PRESETS
+    const parsed = JSON.parse(raw) as ParticipantPreset[]
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_PARTICIPANT_PRESETS
+  } catch {
+    return DEFAULT_PARTICIPANT_PRESETS
+  }
+}
+
+export function saveParticipantPresets(presets: ParticipantPreset[]): void {
+  localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(presets))
+}
 
 export function loadAISettings(): AISettings {
   try {

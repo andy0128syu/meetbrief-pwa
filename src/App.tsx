@@ -1,4 +1,5 @@
 import {
+  BookOpen,
   CheckCircle2,
   Download,
   FileAudio,
@@ -15,8 +16,11 @@ import { AudioImportView } from './components/AudioImportView'
 import { InstallModal } from './components/InstallModal'
 import { LiveStudioView } from './components/LiveStudioView'
 import { MinutesExportView } from './components/MinutesExportView'
+import { ParticipantsModal } from './components/ParticipantsModal'
 import { SettingsGlossaryView } from './components/SettingsGlossaryView'
+import { UserManualModal } from './components/UserManualModal'
 import {
+  DEFAULT_PARTICIPANTS,
   createDemoMeetings,
   db,
   initializeDatabaseIfEmpty,
@@ -45,6 +49,8 @@ function createBlankMeeting(title = '新審查／工作會議'): Meeting {
     createdAt: now,
     updatedAt: now,
     durationSec: 0,
+    expectedParticipantCount: DEFAULT_PARTICIPANTS.length,
+    participants: DEFAULT_PARTICIPANTS.map((p) => ({ ...p, id: generateId('p') })),
     transcript: [],
     questions: [],
     summary: {
@@ -68,6 +74,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('live')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [installModalOpen, setInstallModalOpen] = useState(false)
+  const [manualModalOpen, setManualModalOpen] = useState(false)
+  const [participantsModalTab, setParticipantsModalTab] = useState<'roster' | 'rename' | null>(null)
   const [toastMsg, setToastMsg] = useState<string | null>(null)
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
 
@@ -384,16 +392,34 @@ export default function App() {
             </span>
           </button>
 
-          <button
-            id="btn-open-install-modal"
-            type="button"
-            className="btn btn-secondary btn-sm"
-            style={{ width: '100%' }}
-            onClick={() => setInstallModalOpen(true)}
-          >
-            <Download size={14} />
-            {pwa.isInstalled ? '已安裝為獨立 App' : '安裝到電腦／手機'}
-          </button>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              id="btn-open-manual-sidebar"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ flex: 1 }}
+              onClick={() => {
+                setManualModalOpen(true)
+                setSidebarOpen(false)
+              }}
+            >
+              <BookOpen size={14} />
+              操作說明
+            </button>
+            <button
+              id="btn-open-install-modal"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ flex: 1 }}
+              onClick={() => {
+                setInstallModalOpen(true)
+                setSidebarOpen(false)
+              }}
+            >
+              <Download size={14} />
+              {pwa.isInstalled ? '已安裝' : '安裝 App'}
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -469,6 +495,15 @@ export default function App() {
 
           <div className="topbar-right">
             <button
+              id="btn-open-manual"
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setManualModalOpen(true)}
+            >
+              <BookOpen size={14} />
+              操作說明
+            </button>
+            <button
               type="button"
               className="btn btn-secondary btn-sm"
               onClick={() => setInstallModalOpen(true)}
@@ -490,6 +525,7 @@ export default function App() {
               onSegmentAdded={(seg) => setAudioSegments((prev) => [...prev, seg])}
               onNotify={showToast}
               onGoToImport={() => setActiveTab('import')}
+              onOpenParticipants={(tab = 'roster') => setParticipantsModalTab(tab)}
             />
           )}
 
@@ -507,6 +543,7 @@ export default function App() {
               }
               onNotify={showToast}
               onGoToSettings={() => setActiveTab('settings')}
+              onOpenParticipants={(tab = 'roster') => setParticipantsModalTab(tab)}
             />
           )}
 
@@ -570,6 +607,25 @@ export default function App() {
           </button>
         </nav>
       </div>
+
+      {/* Participant Roster & Batch Rename Modal */}
+      {participantsModalTab && (
+        <ParticipantsModal
+          meeting={activeMeeting}
+          initialTab={participantsModalTab}
+          onUpdateMeeting={handleUpdateActiveMeeting}
+          onNotify={showToast}
+          onClose={() => setParticipantsModalTab(null)}
+        />
+      )}
+
+      {/* Built-in User Manual Modal */}
+      {manualModalOpen && (
+        <UserManualModal
+          onClose={() => setManualModalOpen(false)}
+          onOpenInstallModal={() => setInstallModalOpen(true)}
+        />
+      )}
 
       {/* PWA Cross-Platform Install Modal */}
       {installModalOpen && (

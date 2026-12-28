@@ -73,6 +73,20 @@ export interface ReferenceDoc {
   addedAt: number
 }
 
+export interface Participant {
+  id: string
+  name: string
+  role: SpeakerRole
+  voiceHint?: string
+}
+
+export interface ParticipantPreset {
+  id: string
+  name: string
+  expectedCount: number
+  participants: Participant[]
+}
+
 export interface Meeting {
   id: string
   title: string
@@ -84,6 +98,8 @@ export interface Meeting {
   updatedAt: number
   durationSec: number
   isDemo?: boolean
+  expectedParticipantCount?: number
+  participants?: Participant[]
   transcript: TranscriptEntry[]
   questions: CommitteeQuestion[]
   summary: MeetingSummary

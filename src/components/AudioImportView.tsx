@@ -6,9 +6,10 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Users,
 } from 'lucide-react'
 import { useRef, useState } from 'react'
-import { db } from '../db/database'
+import { DEFAULT_PARTICIPANTS, db } from '../db/database'
 import type {
   AISettings,
   AudioSegmentRecord,
@@ -36,6 +37,7 @@ interface AudioImportViewProps {
   onSegmentDeleted: (segmentId: string) => void
   onNotify: (msg: string) => void
   onGoToSettings: () => void
+  onOpenParticipants: (tab?: 'roster' | 'rename') => void
 }
 
 const FORMAT_LIST = ['.m4a', '.mp3', '.wav', '.ogg', '.webm', '.aac', '.flac', '.opus', '.mp4', '.mov', '.3gp', '.amr']
@@ -51,6 +53,7 @@ export function AudioImportView({
   onSegmentDeleted,
   onNotify,
   onGoToSettings,
+  onOpenParticipants,
 }: AudioImportViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [isDragging, setIsDragging] = useState(false)
@@ -58,6 +61,12 @@ export function AudioImportView({
   const [processingId, setProcessingId] = useState<string | null>(null)
   const [progressStage, setProgressStage] = useState('')
   const [progressPercent, setProgressPercent] = useState(0)
+
+  const participants =
+    meeting.participants && meeting.participants.length > 0
+      ? meeting.participants
+      : DEFAULT_PARTICIPANTS
+  const expectedCount = meeting.expectedParticipantCount ?? participants.length
 
   const handleFilesSelected = async (files: FileList | File[]) => {
     const fileArr = Array.from(files)
@@ -122,6 +131,8 @@ export function AudioImportView({
         glossary,
         referenceDocs: meeting.referenceDocs,
         meetingTitle: meeting.title,
+        participants,
+        expectedParticipantCount: expectedCount,
         onProgress: (stage, pct) => {
           setProgressStage(stage)
           setProgressPercent(pct)
@@ -224,6 +235,26 @@ export function AudioImportView({
                 每個音檔自動開新會議
               </button>
             </div>
+          </div>
+
+          <div
+            className="notice-banner info"
+            style={{ marginBottom: 14, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 220 }}>
+              <Users size={16} style={{ flexShrink: 0 }} />
+              <span>
+                <strong>AI 人聲分辨已連動本場名單（預計 {expectedCount} 人）：</strong>
+                {participants.map((p) => p.name).join('、')}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => onOpenParticipants('roster')}
+            >
+              設定與會名單／聲音特徵
+            </button>
           </div>
 
           <input

@@ -10,12 +10,15 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Sparkles,
   Square,
   Trash2,
+  Users,
   Wand2,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { DEFAULT_PARTICIPANTS } from '../db/database'
 import type {
   AISettings,
   AudioSegmentRecord,
@@ -42,6 +45,7 @@ interface LiveStudioViewProps {
   onSegmentAdded: (segment: AudioSegmentRecord) => void
   onNotify: (msg: string) => void
   onGoToImport: () => void
+  onOpenParticipants: (tab?: 'roster' | 'rename') => void
 }
 
 const SPEAKER_ROLES: SpeakerRole[] = [
@@ -61,7 +65,17 @@ export function LiveStudioView({
   onSegmentAdded,
   onNotify,
   onGoToImport,
+  onOpenParticipants,
 }: LiveStudioViewProps) {
+  const participants = useMemo(
+    () =>
+      meeting.participants && meeting.participants.length > 0
+        ? meeting.participants
+        : DEFAULT_PARTICIPANTS,
+    [meeting.participants]
+  )
+  const expectedCount = meeting.expectedParticipantCount ?? participants.length
+
   const [speakerName, setSpeakerName] = useState('審查委員 A')
   const [speakerRole, setSpeakerRole] = useState<SpeakerRole>(settings.speakerDefaultRole || '審查委員')
   const [quickInput, setQuickInput] = useState('')
@@ -72,6 +86,23 @@ export function LiveStudioView({
   const [activeAudioUrl, setActiveAudioUrl] = useState<string | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const transcriptEndRef = useRef<HTMLDivElement | null>(null)
+
+  // Keyboard shortcuts 1-9 (when not focused inside an input/textarea/select) to switch speaker instantly
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey) return
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      const idx = Number(e.key) - 1
+      if (Number.isInteger(idx) && idx >= 0 && idx < participants.length && idx < 9) {
+        const picked = participants[idx]
+        setSpeakerName(picked.name)
+        setSpeakerRole(picked.role)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [participants])
 
   const latestSegment = audioSegments[audioSegments.length - 1]
 
@@ -420,6 +451,59 @@ export function LiveStudioView({
           <button className="btn btn-secondary btn-sm" onClick={onGoToImport}>
             <FileAudio size={15} />
             音檔 ({audioSegments.length})
+          </button>
+        </div>
+      </div>
+
+      {/* Live Speaker Quick-Switch Bar (Roster + 1-9 Shortcuts + Batch Rename) */}
+      <div className="speaker-quick-bar" aria-label="與會發言人快選列">
+        <span className="speaker-quick-label">
+          <Users size={13} />
+          與會 ({expectedCount}人)
+        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0, overflowX: 'auto' }}>
+          {participants.map((p, idx) => {
+            const isCurrent = speakerName === p.name && speakerRole === p.role
+            return (
+              <button
+                key={p.id}
+                type="button"
+                className={`speaker-chip ${isCurrent ? 'active' : ''} ${p.role === '團隊旁白' ? 'whisper-chip' : ''}`}
+                onClick={() => {
+                  setSpeakerName(p.name)
+                  setSpeakerRole(p.role)
+                }}
+                title={
+                  p.voiceHint
+                    ? `${p.name}（${p.role}｜${p.voiceHint}）`
+                    : `${p.name}（${p.role}）`
+                }
+              >
+                {idx < 9 && <span className="shortcut-key">{idx + 1}</span>}
+                <span>{p.name}</span>
+              </button>
+            )
+          })}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          <button
+            id="btn-open-roster"
+            type="button"
+            className="btn btn-secondary btn-xs"
+            onClick={() => onOpenParticipants('roster')}
+          >
+            <Users size={12} />
+            與會名單
+          </button>
+          <button
+            id="btn-open-batch-rename"
+            type="button"
+            className="btn btn-ghost btn-xs"
+            onClick={() => onOpenParticipants('rename')}
+            title="將整場會議的語者名稱一次批次更名"
+          >
+            <RefreshCw size={12} />
+            批次更名
           </button>
         </div>
       </div>

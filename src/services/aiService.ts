@@ -5,6 +5,7 @@ import type {
   GlossaryTerm,
   Meeting,
   MeetingSummary,
+  Participant,
   QuestionCategory,
   ReferenceDoc,
   SpeakerRole,
@@ -14,6 +15,22 @@ import { applyGlossaryCorrections, formatTimecode, generateId, resolveAudioMimeT
 
 export interface AudioProgressCallback {
   (stage: string, percent: number): void
+}
+
+function buildParticipantsPrompt(
+  participants?: Participant[],
+  expectedCount?: number
+): string {
+  const list = participants || []
+  if (!list.length && !expectedCount) return ''
+  const countLine = expectedCount
+    ? `本場會議預計出席人數：約 ${expectedCount} 人（請勿無故將同一人聲拆成過多不同語者）。`
+    : ''
+  const rows = list.map((p, idx) => {
+    const hint = p.voiceHint?.trim() ? `｜聲音或職責特徵：${p.voiceHint.trim()}` : ''
+    return `${idx + 1}. ${p.name}（角色：${p.role}${hint}）`
+  })
+  return `\n【本場與會人員名單與人聲分辨指引】\n${countLine}\n${rows.join('\n')}\n語者辨識規則：\n- 請結合不同人的音色、男女聲、語氣、離麥克風遠近以及主持人點名線索（如「請陳委員發言」），盡量將 speaker 精準對應至上述名單中的真實姓名與 role。\n- 若出現名單之外的新聲音，請以「審查委員 1」「未列名與會者 1」等一致編號標記，方便會後批次更名。\n`
 }
 
 function buildGlossaryPrompt(glossary: GlossaryTerm[]): string {
@@ -304,23 +321,36 @@ export async function transcribeAndAnalyzeAudioFile(params: {
   glossary: GlossaryTerm[]
   referenceDocs: ReferenceDoc[]
   meetingTitle: string
+  participants?: Participant[]
+  expectedParticipantCount?: number
   onProgress?: AudioProgressCallback
 }): Promise<{
   transcript: TranscriptEntry[]
   questions: CommitteeQuestion[]
   summaryPatch?: Partial<MeetingSummary>
 }> {
-  const { file, fileName, offsetSec = 0, settings, glossary, referenceDocs, meetingTitle, onProgress } = params
+  const {
+    file,
+    fileName,
+    offsetSec = 0,
+    settings,
+    glossary,
+    referenceDocs,
+    meetingTitle,
+    participants,
+    expectedParticipantCount,
+    onProgress,
+  } = params
   const mimeType = resolveAudioMimeType(file, fileName)
 
   const analysisPrompt = `你是台灣資深公共工程／交通／城鄉規劃顧問的審查會議秘書。
-請仔細聆聽這段會議錄音（會議名稱：「${meetingTitle}」），並輸出結構化 JSON（使用繁體中文台灣用語）。
+請仔細聆聽這段會議錄音（會議名稱：「${meetingTitle}」），辨識不同人聲並輸出結構化 JSON（使用繁體中文台灣用語）。
 
 特別注意台灣審查會議的雙層收音特徵：
 1. 請將「正式委員／長官發言」與「麥克風旁我方團隊低聲討論的旁白」明確區分（role 標記為「團隊旁白」）。
 2. 委員常連續條列第 1、2、3... 點並提到具體頁碼（如計畫書第 9 頁、目錄第三大項）、評估表分數、或法規民國年份（如 114 年版、113 年 1 月版），請務必逐條拆解為獨立的 questions 項目，絕不可合併漏掉！
 3. 如果旁邊有「團隊旁白」線索（例如「這版已更新」「前陣子改過了」），請填入對應問題的 teamHint，並在 spokenReplyDraft 巧妙結合參考資料與旁白線索，寫出禮貌、精準、可直接於審查會現場口頭朗讀的回覆草稿。
-${buildGlossaryPrompt(glossary)}${buildReferencePrompt(referenceDocs)}
+${buildParticipantsPrompt(participants, expectedParticipantCount)}${buildGlossaryPrompt(glossary)}${buildReferencePrompt(referenceDocs)}
 請嚴格回傳以下 JSON 格式（不要包含任何多餘說明文字）：
 {
   "transcript": [
@@ -548,7 +578,7 @@ export async function extractQuestionsFromLiveTranscript(params: {
 【會議名稱】${meeting.title}
 【目前已追蹤的提問（請勿重複抽取相同問題）】
 ${existingSummary || '（尚無）'}
-${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
+${buildParticipantsPrompt(meeting.participants, meeting.expectedParticipantCount)}${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
 【現場逐字稿】
 ${transcriptBlock}
 
