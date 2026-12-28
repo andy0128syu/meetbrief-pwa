@@ -331,12 +331,13 @@ export function MinutesExportView({
                   <th style={{ width: '30%' }}>辦理情形／書面回覆說明</th>
                   <th style={{ width: 110 }}>修正頁次</th>
                   <th style={{ width: 100 }}>狀態</th>
+                  <th style={{ width: 52, textAlign: 'center' }}>移除</th>
                 </tr>
               </thead>
               <tbody>
                 {meeting.questions.length === 0 ? (
                   <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: 28, color: 'var(--ink-muted)' }}>
+                    <td colSpan={8} style={{ textAlign: 'center', padding: 28, color: 'var(--ink-muted)' }}>
                       尚無委員審查意見，請點右上角「新增列」或於「會議現場」抓取提問。
                     </td>
                   </tr>
@@ -406,6 +407,25 @@ export function MinutesExportView({
                           <option value="answered">已回覆</option>
                           <option value="followup">會後補件</option>
                         </select>
+                      </td>
+                      <td style={{ textAlign: 'center' }}>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() =>
+                            onUpdateMeeting((prev) => ({
+                              ...prev,
+                              questions: prev.questions
+                                .filter((item) => item.id !== q.id)
+                                .map((item, idx) => ({ ...item, orderNo: idx + 1 })),
+                              updatedAt: Date.now(),
+                            }))
+                          }
+                          aria-label={`移除第 ${q.orderNo} 項審查意見`}
+                          title="移除此列"
+                        >
+                          <Trash2 size={14} />
+                        </button>
                       </td>
                     </tr>
                   ))

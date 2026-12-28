@@ -538,15 +538,32 @@ export function LiveStudioView({
                         {entry.speaker} · {entry.role}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-xs"
-                      onClick={() => handlePromoteToQuestion(entry)}
-                      title="將此段發言直接加入右側委員提問追蹤板"
-                    >
-                      <MessageSquarePlus size={13} />
-                      轉為提問
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => handlePromoteToQuestion(entry)}
+                        title="將此段發言直接加入右側委員提問追蹤板"
+                      >
+                        <MessageSquarePlus size={13} />
+                        轉為提問
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() =>
+                          onUpdateMeeting((prev) => ({
+                            ...prev,
+                            transcript: prev.transcript.filter((t) => t.id !== entry.id),
+                            updatedAt: Date.now(),
+                          }))
+                        }
+                        aria-label="移除此段逐字稿"
+                        title="移除此段逐字稿"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
                   </div>
                   <p className="transcript-text">{entry.text}</p>
                 </article>

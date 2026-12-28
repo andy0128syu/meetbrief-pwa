@@ -69,6 +69,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [installModalOpen, setInstallModalOpen] = useState(false)
   const [toastMsg, setToastMsg] = useState<string | null>(null)
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
 
   const pwa = usePWAInstall()
 
@@ -170,6 +171,7 @@ export default function App() {
   }
 
   const handleDeleteMeeting = async (id: string) => {
+    setPendingDeleteId(null)
     await db.meetings.delete(id)
     await db.audioSegments.where('meetingId').equals(id).delete()
     setMeetings((prev) => {
@@ -185,7 +187,31 @@ export default function App() {
       }
       return remaining
     })
-    showToast('已刪除該會議與對應音檔')
+    showToast('已移除該會議與對應音檔')
+  }
+
+  const handleClearDemos = async () => {
+    const demoIds = meetings.filter((m) => m.isDemo).map((m) => m.id)
+    if (!demoIds.length) return
+    for (const id of demoIds) {
+      await db.meetings.delete(id)
+      await db.audioSegments.where('meetingId').equals(id).delete()
+    }
+    setPendingDeleteId(null)
+    setMeetings((prev) => {
+      const remaining = prev.filter((m) => !m.isDemo)
+      if (remaining.length === 0) {
+        const fallback = createBlankMeeting()
+        void db.meetings.put(fallback)
+        setActiveMeetingId(fallback.id)
+        return [fallback]
+      }
+      if (demoIds.includes(activeMeetingId)) {
+        setActiveMeetingId(remaining[0].id)
+      }
+      return remaining
+    })
+    showToast(`已移除 ${demoIds.length} 筆範例會議`)
   }
 
   const handleImportBackup = async (importedMeetings: Meeting[], importedGlossary: GlossaryTerm[]) => {
@@ -209,6 +235,7 @@ export default function App() {
   }
 
   const aiReady = hasConfiguredAIKey(settings)
+  const hasDemoMeetings = useMemo(() => meetings.some((m) => m.isDemo), [meetings])
 
   if (!ready || !activeMeeting) {
     return (
@@ -261,19 +288,33 @@ export default function App() {
 
         <div className="sidebar-section-label">
           <span>本地會議紀錄（{meetings.length}）</span>
+          {hasDemoMeetings && (
+            <button
+              id="btn-clear-demos"
+              type="button"
+              className="btn btn-ghost btn-xs"
+              style={{ fontSize: 11, color: 'var(--ink-muted)', padding: '2px 6px' }}
+              onClick={() => void handleClearDemos()}
+              title="一次移除所有內建範例會議"
+            >
+              清除範例
+            </button>
+          )}
         </div>
 
         <div className="meeting-list">
           {meetings.map((m) => {
             const pending = m.questions.filter((q) => q.status !== 'answered').length
             const isActive = m.id === activeMeeting.id
+            const isConfirming = pendingDeleteId === m.id
             return (
-              <div key={m.id} style={{ position: 'relative' }}>
+              <div key={m.id} className={`meeting-row ${isActive ? 'active' : ''}`}>
                 <button
                   type="button"
                   className={`meeting-item ${isActive ? 'active' : ''}`}
                   onClick={() => {
                     setActiveMeetingId(m.id)
+                    setPendingDeleteId(null)
                     setSidebarOpen(false)
                   }}
                 >
@@ -292,13 +333,34 @@ export default function App() {
                   className="meeting-delete-btn"
                   onClick={(e) => {
                     e.stopPropagation()
-                    void handleDeleteMeeting(m.id)
+                    setPendingDeleteId(isConfirming ? null : m.id)
                   }}
-                  aria-label={`刪除 ${m.title}`}
-                  title="刪除此會議"
+                  aria-label={`移除 ${m.title}`}
+                  title="移除此會議"
                 >
-                  <Trash2 size={13} />
+                  <Trash2 size={14} />
                 </button>
+                {isConfirming && (
+                  <div className="meeting-confirm-bar">
+                    <span style={{ fontWeight: 600 }}>確定移除？</span>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => setPendingDeleteId(null)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-xs"
+                        onClick={() => void handleDeleteMeeting(m.id)}
+                      >
+                        確認移除
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )
           })}

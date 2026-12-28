@@ -166,25 +166,30 @@ button {
   gap: 4px;
 }
 
+.meeting-row {
+  position: relative;
+  border-radius: var(--radius-md);
+}
+
 .meeting-item {
   width: 100%;
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
-  padding: 10px 12px;
+  padding: 10px 36px 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   transition: background 0.15s ease, border-color 0.15s ease;
-  position: relative;
 }
 
-.meeting-item:hover {
+.meeting-row:hover .meeting-item {
   background: var(--bg-subtle);
 }
 
-.meeting-item.active {
+.meeting-item.active,
+.meeting-row:hover .meeting-item.active {
   background: var(--accent-soft);
   border-color: rgba(27, 77, 122, 0.22);
 }
@@ -197,7 +202,6 @@ button {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  padding-right: 22px;
 }
 
 .meeting-item.active .meeting-item-title {
@@ -216,23 +220,41 @@ button {
   position: absolute;
   top: 8px;
   right: 6px;
-  opacity: 0;
+  opacity: 0.58;
   border: none;
   background: transparent;
   color: var(--ink-muted);
-  padding: 4px;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 6px;
   transition: opacity 0.15s ease, color 0.15s ease, background 0.15s ease;
 }
 
-.meeting-item:hover .meeting-delete-btn,
-.meeting-item.active .meeting-delete-btn {
+.meeting-row:hover .meeting-delete-btn,
+.meeting-row.active .meeting-delete-btn {
   opacity: 1;
 }
 
 .meeting-delete-btn:hover {
   color: var(--danger);
   background: var(--danger-soft);
+}
+
+.meeting-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  margin-top: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid rgba(200, 75, 49, 0.25);
+  font-size: 12px;
+  color: var(--danger);
 }
 
 .sidebar-footer {
