@@ -22,7 +22,7 @@ export function InstallModal({
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
           <div>
             <h2 className="card-title" style={{ fontSize: 18 }}>
-              跨平台安裝「會析通 MeetBrief」到電腦與手機
+              跨平台安裝「議錄助手 MeetBrief」到電腦與手機
             </h2>
             <p className="card-subtitle">
               本程式採用標準 PWA 架構，無需透過 App Store 或 Google Play，所有作業系統都能一鍵安裝並離線開啟。
@@ -36,7 +36,7 @@ export function InstallModal({
         {isInstalled ? (
           <div className="notice-banner success">
             <CheckCircle2 size={17} style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>你目前已透過獨立安裝模式執行「會析通」，可直接在桌面或主畫面隨時開啟使用！</div>
+            <div>你目前已透過獨立安裝模式執行「議錄助手」，可直接在桌面或主畫面隨時開啟使用！</div>
           </div>
         ) : canDirectInstall ? (
           <div
@@ -99,7 +99,7 @@ export function InstallModal({
           <ol style={{ margin: 0, paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 14 }}>
             <li>使用 <strong>Google Chrome</strong> 或 <strong>Microsoft Edge</strong> 開啟本程式網址。</li>
             <li>點擊瀏覽器網址列最右側的<strong>「安裝應用程式」圖示</strong>（或點右上角選單 →「儲存與分享」→「安裝頁面為應用程式」）。</li>
-            <li>按下「安裝」後，桌面與應用程式清單就會出現獨立的<strong>「會析通」</strong>App 圖示，開會時可像原生軟體一樣獨立視窗運作。</li>
+            <li>按下「安裝」後，桌面與應用程式清單就會出現獨立的<strong>「議錄助手」</strong>App 圖示，開會時可像原生軟體一樣獨立視窗運作。</li>
           </ol>
         )}
 
@@ -108,7 +108,7 @@ export function InstallModal({
             <li>請務必使用 iPhone / iPad 內建的 <strong>Safari 瀏覽器</strong>開啟本程式網址。</li>
             <li>點擊畫面底部中央的<strong>「分享」按鈕</strong>（正方形往上箭頭圖示）。</li>
             <li>往下滑動選單，點擊<strong>「加入主畫面」</strong>，再點右上角「新增」。</li>
-            <li>完成後就能從主畫面全螢幕開啟「會析通」，支援麥克風錄音與防休眠鎖定！</li>
+            <li>完成後就能從主畫面全螢幕開啟「議錄助手」，支援麥克風錄音與防休眠鎖定！</li>
           </ol>
         )}
 
@@ -116,7 +116,7 @@ export function InstallModal({
           <ol style={{ margin: 0, paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 14 }}>
             <li>使用手機 <strong>Google Chrome</strong> 或 <strong>Edge</strong> 開啟本程式網址。</li>
             <li>點擊瀏覽器右上角 <strong>⋮ 選單</strong>，選擇<strong>「安裝應用程式」</strong>或<strong>「加到主畫面」</strong>。</li>
-            <li>確認安裝後，手機桌面與應用程式抽屜即會出現「會析通」獨立 App，可離線查閱會議紀錄與即時錄音。</li>
+            <li>確認安裝後，手機桌面與應用程式抽屜即會出現「議錄助手」獨立 App，可離線查閱會議紀錄與即時錄音。</li>
           </ol>
         )}
 

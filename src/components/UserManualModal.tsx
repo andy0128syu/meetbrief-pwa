@@ -22,7 +22,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
   const [section, setSection] = useState<GuideSection>('quickstart')
 
   const handleDownloadGuide = () => {
-    const content = `# 會析通 MeetBrief 操作說明書
+    const content = `# 議錄助手 MeetBrief 操作說明書
 
 線上網址：https://andy0128syu.github.io/meetbrief-pwa/
 
@@ -50,7 +50,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = '會析通_MeetBrief_操作說明書.md'
+    a.download = '議錄助手_MeetBrief_操作說明書.md'
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
@@ -70,7 +70,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
           <div>
             <h2 className="card-title" style={{ fontSize: 18 }}>
               <BookOpen size={19} />
-              會析通 MeetBrief 操作說明書
+              議錄助手 MeetBrief 操作說明書
             </h2>
             <p className="card-subtitle">
               純前端本地優先 PWA：所有錄音、逐字稿與 AI 金鑰皆保存於個人裝置，安全不外洩。

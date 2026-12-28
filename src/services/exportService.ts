@@ -472,5 +472,5 @@ export function exportFullBackupJson(meetings: Meeting[], glossary: GlossaryTerm
     type: 'application/json;charset=utf-8',
   })
   const dateStr = new Date().toISOString().slice(0, 10)
-  downloadBlob(blob, `會析通MeetBrief_本地備份_${dateStr}.json`)
+  downloadBlob(blob, `議錄助手MeetBrief_本地備份_${dateStr}.json`)
 }

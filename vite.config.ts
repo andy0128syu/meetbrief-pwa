@@ -10,8 +10,8 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
       manifest: {
-        name: '會析通 MeetBrief — 會議即時轉譯與委員回覆助理',
-        short_name: '會析通',
+        name: '議錄助手 MeetBrief — 會議即時轉譯與委員回覆助理',
+        short_name: '議錄助手',
         description:
           '專為工程顧問與審查會議打造的跨平台 PWA：支援即時錄音、混合式語音轉譯、全格式音檔批次整理、委員提問追蹤與一鍵匯出 Word／Excel 意見回覆對照表。',
         theme_color: '#1B4D7A',

@@ -248,7 +248,7 @@ export default function App() {
   if (!ready || !activeMeeting) {
     return (
       <div style={{ display: 'flex', height: '100dvh', alignItems: 'center', justifyContent: 'center', color: 'var(--ink-muted)' }}>
-        正在載入會析通本地資料庫...
+        正在載入議錄助手本地資料庫...
       </div>
     )
   }
@@ -265,9 +265,9 @@ export default function App() {
       <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="會議清單">
         <div className="sidebar-brand">
           <div className="brand-lockup">
-            <img src="./pwa-192x192.png" alt="會析通圖示" className="brand-logo" />
+            <img src="./pwa-192x192.png" alt="議錄助手圖示" className="brand-logo" />
             <div>
-              <div className="brand-title">會析通 MeetBrief</div>
+              <div className="brand-title">議錄助手 MeetBrief</div>
               <div className="brand-subtitle">即時轉譯 · 委員回覆助理</div>
             </div>
           </div>
