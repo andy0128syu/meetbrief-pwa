@@ -1,0 +1,105 @@
+import type { GlossaryTerm } from '../types/meeting'
+
+export function generateId(prefix = 'id'): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+export function formatTimecode(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds || 0))
+  const hrs = Math.floor(safe / 3600)
+  const mins = Math.floor((safe % 3600) / 60)
+  const secs = safe % 60
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)))
+  const value = bytes / Math.pow(1024, i)
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[i]}`
+}
+
+export function applyGlossaryCorrections(text: string, glossary: GlossaryTerm[]): string {
+  let result = text
+  for (const item of glossary) {
+    if (!item.aliases || item.aliases.length === 0) continue
+    for (const alias of item.aliases) {
+      const trimmed = alias.trim()
+      if (!trimmed) continue
+      result = result.split(trimmed).join(item.term)
+    }
+  }
+  return result
+}
+
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  m4a: 'audio/mp4',
+  mp4: 'audio/mp4',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/ogg',
+  webm: 'audio/webm',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  mov: 'video/quicktime',
+  '3gp': 'audio/3gpp',
+  amr: 'audio/amr',
+  wma: 'audio/x-ms-wma',
+}
+
+export const SUPPORTED_AUDIO_ACCEPT =
+  'audio/*,.m4a,.mp3,.wav,.ogg,.webm,.aac,.flac,.opus,.mp4,.mov,.3gp,.amr,.wma'
+
+export function resolveAudioMimeType(file: File | Blob, fileName = ''): string {
+  const ext = fileName.split('.').pop()?.toLowerCase() ?? ''
+  if (ext && EXTENSION_MIME_MAP[ext]) {
+    return EXTENSION_MIME_MAP[ext]
+  }
+  if (file.type && file.type !== 'application/octet-stream') {
+    if (file.type === 'audio/x-m4a' || file.type === 'audio/m4a') return 'audio/mp4'
+    return file.type
+  }
+  return 'audio/mp4'
+}
+
+export function probeAudioDuration(blob: Blob): Promise<number> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob)
+    const audio = new Audio()
+    audio.preload = 'metadata'
+    const cleanup = () => {
+      URL.revokeObjectURL(url)
+    }
+    audio.onloadedmetadata = () => {
+      const duration = Number.isFinite(audio.duration) ? Math.round(audio.duration) : 0
+      cleanup()
+      resolve(duration)
+    }
+    audio.onerror = () => {
+      cleanup()
+      resolve(0)
+    }
+    audio.src = url
+  })
+}
+
+export function getBestRecorderMimeType(): string {
+  if (typeof MediaRecorder === 'undefined') return ''
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4;codecs=mp4a.40.2',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+  ]
+  for (const type of candidates) {
+    if (MediaRecorder.isTypeSupported(type)) {
+      return type
+    }
+  }
+  return ''
+}

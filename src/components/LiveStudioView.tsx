@@ -1,0 +1,750 @@
+import {
+  CheckCircle2,
+  Circle,
+  Copy,
+  FileAudio,
+  Lightbulb,
+  Loader2,
+  MessageSquarePlus,
+  Mic,
+  Pause,
+  Play,
+  Plus,
+  Sparkles,
+  Square,
+  Trash2,
+  Wand2,
+} from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  AISettings,
+  AudioSegmentRecord,
+  CommitteeQuestion,
+  GlossaryTerm,
+  Meeting,
+  SpeakerRole,
+  TranscriptEntry,
+} from '../types/meeting'
+import { useLiveRecorder } from '../hooks/useLiveRecorder'
+import {
+  extractQuestionsFromLiveTranscript,
+  generateSpokenReplyForQuestion,
+  hasConfiguredAIKey,
+} from '../services/aiService'
+import { applyGlossaryCorrections, formatTimecode, generateId } from '../utils/format'
+
+interface LiveStudioViewProps {
+  meeting: Meeting
+  audioSegments: AudioSegmentRecord[]
+  settings: AISettings
+  glossary: GlossaryTerm[]
+  onUpdateMeeting: (updater: (prev: Meeting) => Meeting) => void
+  onSegmentAdded: (segment: AudioSegmentRecord) => void
+  onNotify: (msg: string) => void
+  onGoToImport: () => void
+}
+
+const SPEAKER_ROLES: SpeakerRole[] = [
+  '審查委員',
+  '主席／長官',
+  '業務單位',
+  '我方團隊',
+  '團隊旁白',
+]
+
+export function LiveStudioView({
+  meeting,
+  audioSegments,
+  settings,
+  glossary,
+  onUpdateMeeting,
+  onSegmentAdded,
+  onNotify,
+  onGoToImport,
+}: LiveStudioViewProps) {
+  const [speakerName, setSpeakerName] = useState('審查委員 A')
+  const [speakerRole, setSpeakerRole] = useState<SpeakerRole>(settings.speakerDefaultRole || '審查委員')
+  const [quickInput, setQuickInput] = useState('')
+  const [questionFilter, setQuestionFilter] = useState<'all' | 'pending' | 'answered'>('all')
+  const [mobilePane, setMobilePane] = useState<'transcript' | 'questions'>('questions')
+  const [isExtracting, setIsExtracting] = useState(false)
+  const [generatingReplyId, setGeneratingReplyId] = useState<string | null>(null)
+  const [activeAudioUrl, setActiveAudioUrl] = useState<string | null>(null)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null)
+
+  const latestSegment = audioSegments[audioSegments.length - 1]
+
+  useEffect(() => {
+    if (!latestSegment) {
+      setActiveAudioUrl(null)
+      return
+    }
+    const url = URL.createObjectURL(latestSegment.blob)
+    setActiveAudioUrl(url)
+    return () => URL.revokeObjectURL(url)
+  }, [latestSegment?.id])
+
+  const recorder = useLiveRecorder({
+    meetingId: meeting.id,
+    initialOffsetSec: meeting.durationSec || 0,
+    glossary,
+    defaultSpeaker: speakerName,
+    defaultRole: speakerRole,
+    onTranscriptCommit: (entry) => {
+      onUpdateMeeting((prev) => ({
+        ...prev,
+        transcript: [...prev.transcript, entry],
+        updatedAt: Date.now(),
+      }))
+    },
+    onSegmentSaved: (seg) => {
+      onSegmentAdded(seg)
+    },
+    onDurationTick: (totalSec) => {
+      onUpdateMeeting((prev) => ({
+        ...prev,
+        durationSec: Math.max(prev.durationSec, totalSec),
+      }))
+    },
+  })
+
+  useEffect(() => {
+    if (recorder.isRecording) {
+      transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    }
+  }, [meeting.transcript.length, recorder.isRecording])
+
+  const pendingCount = useMemo(
+    () => meeting.questions.filter((q) => q.status !== 'answered').length,
+    [meeting.questions]
+  )
+  const answeredCount = meeting.questions.length - pendingCount
+
+  const visibleQuestions = useMemo(() => {
+    if (questionFilter === 'pending') return meeting.questions.filter((q) => q.status !== 'answered')
+    if (questionFilter === 'answered') return meeting.questions.filter((q) => q.status === 'answered')
+    return meeting.questions
+  }, [meeting.questions, questionFilter])
+
+  const handleAddQuickEntry = (asRole?: SpeakerRole) => {
+    const text = quickInput.trim()
+    if (!text) return
+    const targetRole = asRole || speakerRole
+    const corrected = applyGlossaryCorrections(text, glossary)
+    const timestampSec = recorder.isRecording
+      ? (meeting.durationSec || 0)
+      : (meeting.transcript[meeting.transcript.length - 1]?.timestampSec || 0) + 15
+
+    const newEntry: TranscriptEntry = {
+      id: generateId('tr'),
+      timestampSec,
+      speaker: targetRole === '團隊旁白' ? '我方團隊（旁白）' : speakerName || targetRole,
+      role: targetRole,
+      text: corrected,
+      source: 'manual',
+      isRefined: true,
+    }
+
+    onUpdateMeeting((prev) => ({
+      ...prev,
+      transcript: [...prev.transcript, newEntry],
+      updatedAt: Date.now(),
+    }))
+    setQuickInput('')
+  }
+
+  const handlePromoteToQuestion = (entry: TranscriptEntry) => {
+    const newQ: CommitteeQuestion = {
+      id: generateId('q'),
+      orderNo: meeting.questions.length + 1,
+      timestampSec: entry.timestampSec,
+      speaker: entry.speaker || '審查委員',
+      category: '一般意見',
+      pageRef: '',
+      regulationRef: '',
+      questionText: entry.text,
+      teamHint: '',
+      spokenReplyDraft: '',
+      formalResponse: '',
+      revisedPage: '',
+      owner: '',
+      status: 'pending',
+      createdAt: Date.now(),
+    }
+    onUpdateMeeting((prev) => ({
+      ...prev,
+      questions: [...prev.questions, newQ],
+      updatedAt: Date.now(),
+    }))
+    setMobilePane('questions')
+    onNotify(`已加入提問追蹤板 #${newQ.orderNo}`)
+  }
+
+  const handleExtractQuestions = async () => {
+    if (!meeting.transcript.length) {
+      onNotify('目前尚未有逐字稿，請先開始錄音、手動輸入或匯入音檔。')
+      return
+    }
+    setIsExtracting(true)
+    try {
+      const { refinedEntries, newQuestions, usedLocalFallback } =
+        await extractQuestionsFromLiveTranscript({ meeting, settings, glossary })
+
+      onUpdateMeeting((prev) => {
+        let updatedTranscript = prev.transcript
+        if (refinedEntries?.length) {
+          const map = new Map(refinedEntries.map((r) => [r.id, r]))
+          updatedTranscript = prev.transcript.map((item) => {
+            const hit = map.get(item.id)
+            return hit
+              ? { ...item, text: hit.text, role: hit.role, speaker: hit.speaker, isRefined: true }
+              : item
+          })
+        }
+        return {
+          ...prev,
+          transcript: updatedTranscript,
+          questions: [...prev.questions, ...newQuestions],
+          updatedAt: Date.now(),
+        }
+      })
+
+      if (newQuestions.length > 0) {
+        onNotify(
+          usedLocalFallback
+            ? `已用本地智慧規則抽取 ${newQuestions.length} 項委員提問（填入 Gemini API Key 可享更精準 AI 精修）`
+            : `AI 已精修逐字稿並新增 ${newQuestions.length} 項委員提問與回覆草稿！`
+        )
+        setMobilePane('questions')
+      } else {
+        onNotify(
+          usedLocalFallback
+            ? '未偵測到新的條列提問，你也可以點選逐字稿旁的「轉為提問」手動加入。'
+            : '已完成逐字稿精修，目前沒有新增未追蹤的委員提問。'
+        )
+      }
+    } catch (err) {
+      onNotify(`分析失敗：${err instanceof Error ? err.message : '請檢查 API 設定'}`)
+    } finally {
+      setIsExtracting(false)
+    }
+  }
+
+  const handleGenerateReply = async (question: CommitteeQuestion) => {
+    setGeneratingReplyId(question.id)
+    try {
+      const res = await generateSpokenReplyForQuestion({
+        question,
+        meeting,
+        settings,
+        glossary,
+      })
+      onUpdateMeeting((prev) => ({
+        ...prev,
+        questions: prev.questions.map((q) =>
+          q.id === question.id
+            ? {
+                ...q,
+                spokenReplyDraft: res.spokenReplyDraft,
+                formalResponse: q.formalResponse || res.formalResponse,
+              }
+            : q
+        ),
+        updatedAt: Date.now(),
+      }))
+      onNotify(
+        res.usedLocalFallback
+          ? '已生成現場口頭回覆模板（設定 Gemini API Key 可依簡報資料生成客製化回覆）'
+          : `已為 #${question.orderNo} 生成現場口頭回覆小抄！`
+      )
+    } catch (err) {
+      onNotify(`生成回覆失敗：${err instanceof Error ? err.message : '未知錯誤'}`)
+    } finally {
+      setGeneratingReplyId(null)
+    }
+  }
+
+  const handleAddBlankQuestion = () => {
+    const newQ: CommitteeQuestion = {
+      id: generateId('q'),
+      orderNo: meeting.questions.length + 1,
+      timestampSec: meeting.durationSec || 0,
+      speaker: speakerName || '審查委員',
+      category: '一般意見',
+      pageRef: '',
+      regulationRef: '',
+      questionText: '',
+      teamHint: '',
+      spokenReplyDraft: '',
+      formalResponse: '',
+      revisedPage: '',
+      owner: '',
+      status: 'pending',
+      createdAt: Date.now(),
+    }
+    onUpdateMeeting((prev) => ({
+      ...prev,
+      questions: [...prev.questions, newQ],
+      updatedAt: Date.now(),
+    }))
+  }
+
+  const updateQuestion = (id: string, patch: Partial<CommitteeQuestion>) => {
+    onUpdateMeeting((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => (q.id === id ? { ...q, ...patch } : q)),
+      updatedAt: Date.now(),
+    }))
+  }
+
+  const deleteQuestion = (id: string) => {
+    onUpdateMeeting((prev) => ({
+      ...prev,
+      questions: prev.questions
+        .filter((q) => q.id !== id)
+        .map((q, idx) => ({ ...q, orderNo: idx + 1 })),
+      updatedAt: Date.now(),
+    }))
+  }
+
+  const copyText = async (text: string) => {
+    if (!text) return
+    try {
+      await navigator.clipboard.writeText(text)
+      onNotify('已複製回覆要點到剪貼簿')
+    } catch {
+      onNotify('複製失敗，請手動選取文字')
+    }
+  }
+
+  const jumpAudioTo = (sec: number) => {
+    if (!audioRef.current) return
+    audioRef.current.currentTime = Math.max(0, sec)
+    audioRef.current.play().catch(() => {})
+  }
+
+  const meterHeights = [0.4, 0.75, 1, 0.85, 0.55].map((w) =>
+    Math.max(4, Math.round(4 + recorder.audioLevel * w * 18))
+  )
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+      {/* Live Recorder Bar */}
+      <div className="recorder-strip">
+        <div className="recorder-controls">
+          {!recorder.isRecording ? (
+            <button
+              id="btn-start-recording"
+              className="btn btn-danger"
+              onClick={recorder.startRecording}
+            >
+              <Mic size={16} />
+              開始即時錄音
+            </button>
+          ) : (
+            <>
+              <button
+                id="btn-pause-recording"
+                className="btn btn-secondary"
+                onClick={recorder.togglePause}
+              >
+                {recorder.isPaused ? <Play size={15} /> : <Pause size={15} />}
+                {recorder.isPaused ? '繼續' : '暫停'}
+              </button>
+              <button
+                id="btn-stop-recording"
+                className="btn btn-danger"
+                onClick={recorder.stopRecording}
+              >
+                <Square size={14} />
+                結束並存檔
+              </button>
+            </>
+          )}
+
+          <div className="record-timer" aria-label="錄音時間">
+            {recorder.isRecording && !recorder.isPaused && <span className="rec-dot" />}
+            {formatTimecode(recorder.isRecording ? recorder.elapsedSec : meeting.durationSec)}
+          </div>
+
+          {recorder.isRecording && (
+            <div className="level-meter" aria-hidden="true">
+              {meterHeights.map((h, i) => (
+                <span key={i} className="level-bar" style={{ height: `${h}px` }} />
+              ))}
+            </div>
+          )}
+
+          <div className="speaker-selector">
+            <select
+              aria-label="發言角色"
+              className="select-inline"
+              value={speakerRole}
+              onChange={(e) => {
+                const role = e.target.value as SpeakerRole
+                setSpeakerRole(role)
+                if (role === '審查委員') setSpeakerName('審查委員 A')
+                else if (role === '主席／長官') setSpeakerName('主席／長官')
+                else if (role === '團隊旁白') setSpeakerName('我方團隊（旁白）')
+                else setSpeakerName(role)
+              }}
+            >
+              {SPEAKER_ROLES.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+            <input
+              aria-label="發言人名稱"
+              className="input-inline"
+              style={{ width: 124 }}
+              value={speakerName}
+              onChange={(e) => setSpeakerName(e.target.value)}
+              placeholder="發言人稱謂"
+            />
+          </div>
+        </div>
+
+        <div className="recorder-controls">
+          <button
+            id="btn-extract-questions"
+            className="btn btn-primary"
+            onClick={handleExtractQuestions}
+            disabled={isExtracting}
+          >
+            {isExtracting ? <Loader2 size={15} className="spin" /> : <Sparkles size={15} />}
+            {hasConfiguredAIKey(settings) ? 'AI 精修＆抓取提問' : '智慧抓取提問'}
+          </button>
+          <button className="btn btn-secondary btn-sm" onClick={onGoToImport}>
+            <FileAudio size={15} />
+            音檔 ({audioSegments.length})
+          </button>
+        </div>
+      </div>
+
+      {/* Status / Error Feedback */}
+      {(recorder.errorMessage || recorder.statusMessage) && (
+        <div style={{ padding: '8px 18px', background: 'var(--bg-surface)', borderBottom: '1px solid var(--border-subtle)' }}>
+          {recorder.errorMessage ? (
+            <div className="notice-banner error">{recorder.errorMessage}</div>
+          ) : (
+            <div className="notice-banner info">{recorder.statusMessage}</div>
+          )}
+        </div>
+      )}
+
+      {/* Optional compact audio player when meeting has recorded/imported audio */}
+      {activeAudioUrl && latestSegment && (
+        <div
+          style={{
+            padding: '8px 18px',
+            background: 'var(--bg-subtle)',
+            borderBottom: '1px solid var(--border-subtle)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
+            音訊回放：{latestSegment.fileName}
+          </span>
+          <audio ref={audioRef} controls src={activeAudioUrl} style={{ height: 32, flex: 1, minWidth: 220 }} />
+        </div>
+      )}
+
+      {/* Mobile Pane Switcher */}
+      <div className="live-mobile-toggle">
+        <button
+          className={`btn btn-sm ${mobilePane === 'questions' ? 'btn-primary' : 'btn-secondary'}`}
+          style={{ flex: 1 }}
+          onClick={() => setMobilePane('questions')}
+        >
+          提問回覆板（待回 {pendingCount}）
+        </button>
+        <button
+          className={`btn btn-sm ${mobilePane === 'transcript' ? 'btn-primary' : 'btn-secondary'}`}
+          style={{ flex: 1 }}
+          onClick={() => setMobilePane('transcript')}
+        >
+          即時逐字稿（{meeting.transcript.length}）
+        </button>
+      </div>
+
+      {/* Dual Split Studio */}
+      <div className="studio-split">
+        {/* LEFT PANE: Live Transcript Stream */}
+        <section className={`studio-pane left-pane ${mobilePane !== 'transcript' ? 'hidden-mobile' : ''}`}>
+          <div className="pane-header">
+            <div className="pane-title">
+              即時逐字稿
+              <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-muted)' }}>
+                （共 {meeting.transcript.length} 段）
+              </span>
+            </div>
+            <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+              {recorder.speechSupported ? '瀏覽器免費即時字幕就緒' : '純錄音備份模式'}
+            </span>
+          </div>
+
+          <div className="pane-scroll">
+            {recorder.interimText && (
+              <div className="interim-box">
+                <Loader2 size={15} className="spin" style={{ marginTop: 3, flexShrink: 0 }} />
+                <div>
+                  <strong>即時辨識中：</strong>
+                  {recorder.interimText}
+                </div>
+              </div>
+            )}
+
+            {meeting.transcript.length === 0 ? (
+              <div className="empty-state">
+                <Mic size={28} />
+                <h3>尚未開始記錄逐字稿</h3>
+                <p>
+                  點擊上方「開始即時錄音」即可同步開啟免費即時字幕與每分鐘自動分段存檔，或直接在下方輸入現場重點／前往「匯入音檔」整理既有錄音。
+                </p>
+              </div>
+            ) : (
+              meeting.transcript.map((entry) => (
+                <article
+                  key={entry.id}
+                  className={`transcript-card ${entry.role === '團隊旁白' ? 'role-whisper' : ''}`}
+                >
+                  <div className="transcript-meta">
+                    <div className="transcript-meta-left">
+                      <button
+                        type="button"
+                        className={`time-chip ${activeAudioUrl ? 'clickable' : ''}`}
+                        onClick={() => jumpAudioTo(entry.timestampSec)}
+                        title={activeAudioUrl ? '點擊跳轉音檔播放此時間點' : '發言時間點'}
+                      >
+                        {formatTimecode(entry.timestampSec)}
+                      </button>
+                      <span
+                        className={`role-tag ${
+                          entry.role === '審查委員' || entry.role === '主席／長官'
+                            ? 'committee'
+                            : entry.role === '團隊旁白'
+                              ? 'whisper'
+                              : entry.role === '我方團隊'
+                                ? 'team'
+                                : ''
+                        }`}
+                      >
+                        {entry.speaker} · {entry.role}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      onClick={() => handlePromoteToQuestion(entry)}
+                      title="將此段發言直接加入右側委員提問追蹤板"
+                    >
+                      <MessageSquarePlus size={13} />
+                      轉為提問
+                    </button>
+                  </div>
+                  <p className="transcript-text">{entry.text}</p>
+                </article>
+              ))
+            )}
+            <div ref={transcriptEndRef} />
+          </div>
+
+          {/* Quick Live Note Composer */}
+          <div className="quick-composer">
+            <input
+              id="input-quick-transcript"
+              value={quickInput}
+              onChange={(e) => setQuickInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  handleAddQuickEntry()
+                }
+              }}
+              placeholder="現場速記委員意見或同事旁白（按 Enter 送出）..."
+            />
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => handleAddQuickEntry('團隊旁白')}
+              title="記錄團隊內部旁白線索（會自動納入回覆參考）"
+            >
+              旁白
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => handleAddQuickEntry()}
+            >
+              送出
+            </button>
+          </div>
+        </section>
+
+        {/* RIGHT PANE: Committee Question Tracker & Rapid Spoken Reply Copilot */}
+        <section className={`studio-pane right-pane ${mobilePane !== 'questions' ? 'hidden-mobile' : ''}`}>
+          <div className="pane-header">
+            <div className="pane-title">
+              委員／長官提問追蹤板
+              <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-muted)' }}>
+                待回覆 {pendingCount} / 已回覆 {answeredCount}
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div className="filter-pills">
+                <button
+                  className={`filter-pill ${questionFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setQuestionFilter('all')}
+                >
+                  全部 ({meeting.questions.length})
+                </button>
+                <button
+                  className={`filter-pill ${questionFilter === 'pending' ? 'active' : ''}`}
+                  onClick={() => setQuestionFilter('pending')}
+                >
+                  待回覆 ({pendingCount})
+                </button>
+                <button
+                  className={`filter-pill ${questionFilter === 'answered' ? 'active' : ''}`}
+                  onClick={() => setQuestionFilter('answered')}
+                >
+                  已回覆 ({answeredCount})
+                </button>
+              </div>
+              <button
+                id="btn-add-question"
+                className="btn btn-secondary btn-xs"
+                onClick={handleAddBlankQuestion}
+              >
+                <Plus size={13} />
+                新增條目
+              </button>
+            </div>
+          </div>
+
+          <div className="pane-scroll">
+            {visibleQuestions.length === 0 ? (
+              <div className="empty-state">
+                <CheckCircle2 size={28} />
+                <h3>{questionFilter === 'pending' ? '所有提問皆已回覆！' : '尚無委員提問項目'}</h3>
+                <p>
+                  點擊上方「AI 精修＆抓取提問」，系統會自動把逐字稿中的第 1、2、3... 點審查意見拆解成可追蹤卡片並生成口頭回覆要點。
+                </p>
+              </div>
+            ) : (
+              visibleQuestions.map((q) => {
+                const isAnswered = q.status === 'answered'
+                return (
+                  <article
+                    key={q.id}
+                    className={`question-card ${isAnswered ? 'answered' : ''}`}
+                  >
+                    <div className="question-top">
+                      <div className="question-badges">
+                        <span className="order-num">#{q.orderNo}</span>
+                        <span className="cat-badge">{q.category}</span>
+                        <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
+                          {q.speaker}
+                        </span>
+                        <button
+                          type="button"
+                          className={`time-chip ${activeAudioUrl ? 'clickable' : ''}`}
+                          onClick={() => jumpAudioTo(q.timestampSec)}
+                        >
+                          {formatTimecode(q.timestampSec)}
+                        </button>
+                        {q.pageRef && <span className="ref-badge">{q.pageRef}</span>}
+                        {q.regulationRef && <span className="ref-badge">{q.regulationRef}</span>}
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <button
+                          type="button"
+                          className={`status-toggle ${isAnswered ? 'answered' : 'pending'}`}
+                          onClick={() =>
+                            updateQuestion(q.id, { status: isAnswered ? 'pending' : 'answered' })
+                          }
+                        >
+                          {isAnswered ? <CheckCircle2 size={13} /> : <Circle size={13} />}
+                          {isAnswered ? '已回覆' : '待回覆'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() => deleteQuestion(q.id)}
+                          aria-label="刪除此提問"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <textarea
+                      className="table-textarea"
+                      style={{ fontWeight: 500, fontSize: 14.5, padding: '2px 4px', minHeight: 46 }}
+                      value={q.questionText}
+                      placeholder="輸入委員或長官的提問／審查意見..."
+                      onChange={(e) => updateQuestion(q.id, { questionText: e.target.value })}
+                    />
+
+                    {q.teamHint && (
+                      <div className="team-hint-box">
+                        <Lightbulb size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                        <div>
+                          <strong>團隊旁白線索：</strong>
+                          {q.teamHint}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="reply-draft-box">
+                      <div className="reply-draft-label">
+                        <span>現場口頭回覆小抄（可直接起立朗讀）</span>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() => copyText(q.spokenReplyDraft)}
+                            disabled={!q.spokenReplyDraft}
+                          >
+                            <Copy size={12} />
+                            複製
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            onClick={() => handleGenerateReply(q)}
+                            disabled={generatingReplyId === q.id}
+                          >
+                            {generatingReplyId === q.id ? (
+                              <Loader2 size={12} className="spin" />
+                            ) : (
+                              <Wand2 size={12} />
+                            )}
+                            {q.spokenReplyDraft ? '重新生成' : '生成回覆要點'}
+                          </button>
+                        </div>
+                      </div>
+                      <textarea
+                        className="reply-draft-textarea"
+                        value={q.spokenReplyDraft}
+                        placeholder="點擊右上角「生成回覆要點」，系統將依據簡報參考資料與團隊旁白線索產生得體的口頭回應..."
+                        onChange={(e) => updateQuestion(q.id, { spokenReplyDraft: e.target.value })}
+                      />
+                    </div>
+                  </article>
+                )
+              })
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  )
+}

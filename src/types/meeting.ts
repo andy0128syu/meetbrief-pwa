@@ -1,0 +1,128 @@
+export type MeetingType = '審查會議' | '府內工作會議' | '內部討論' | '簡報說明會' | '其他會議'
+
+export type SpeakerRole =
+  | '審查委員'
+  | '主席／長官'
+  | '業務單位'
+  | '我方團隊'
+  | '團隊旁白'
+  | '未指定'
+
+export type QuestionStatus = 'pending' | 'answered' | 'followup'
+
+export type QuestionCategory =
+  | '數據核對'
+  | '法規更新'
+  | '章節缺漏'
+  | '評分修正'
+  | '經費期程'
+  | '政策方向'
+  | '現場協調'
+  | '一般意見'
+
+export interface TranscriptEntry {
+  id: string
+  timestampSec: number
+  speaker: string
+  role: SpeakerRole
+  text: string
+  source: 'web-speech' | 'ai-audio' | 'manual'
+  isRefined?: boolean
+  segmentId?: string
+}
+
+export interface CommitteeQuestion {
+  id: string
+  orderNo: number
+  timestampSec: number
+  speaker: string
+  category: QuestionCategory
+  pageRef: string
+  regulationRef: string
+  questionText: string
+  teamHint: string
+  spokenReplyDraft: string
+  formalResponse: string
+  revisedPage: string
+  owner: string
+  status: QuestionStatus
+  createdAt: number
+}
+
+export interface ActionItem {
+  id: string
+  horizon: '短期' | '中期' | '長期' | '立即辦理'
+  task: string
+  owner: string
+  dueDate: string
+  done: boolean
+}
+
+export interface MeetingSummary {
+  executiveSummary: string
+  keyDecisions: string[]
+  policyHighlights: string[]
+  actionItems: ActionItem[]
+  updatedAt: number
+}
+
+export interface ReferenceDoc {
+  id: string
+  title: string
+  content: string
+  addedAt: number
+}
+
+export interface Meeting {
+  id: string
+  title: string
+  projectCode: string
+  meetingType: MeetingType
+  location: string
+  dateStr: string
+  createdAt: number
+  updatedAt: number
+  durationSec: number
+  isDemo?: boolean
+  transcript: TranscriptEntry[]
+  questions: CommitteeQuestion[]
+  summary: MeetingSummary
+  referenceDocs: ReferenceDoc[]
+}
+
+export interface AudioSegmentRecord {
+  id: string
+  meetingId: string
+  fileName: string
+  mimeType: string
+  sizeBytes: number
+  durationSec: number
+  offsetSec: number
+  createdAt: number
+  source: 'live-chunk' | 'imported-file'
+  blob: Blob
+}
+
+export interface GlossaryTerm {
+  id: string
+  term: string
+  aliases: string[]
+  category: string
+  note?: string
+}
+
+export type AIProvider = 'gemini' | 'openai-compatible'
+
+export interface AISettings {
+  provider: AIProvider
+  geminiApiKey: string
+  geminiModel: string
+  openaiApiKey: string
+  openaiBaseUrl: string
+  openaiModel: string
+  autoExtractIntervalMin: number
+  speakerDefaultRole: SpeakerRole
+  organizationName: string
+}
+
+export type ActiveTab = 'live' | 'import' | 'minutes' | 'settings'

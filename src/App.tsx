@@ -1,0 +1,531 @@
+import {
+  CheckCircle2,
+  Download,
+  FileAudio,
+  FileText,
+  Menu,
+  Mic,
+  Plus,
+  Settings,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { AudioImportView } from './components/AudioImportView'
+import { InstallModal } from './components/InstallModal'
+import { LiveStudioView } from './components/LiveStudioView'
+import { MinutesExportView } from './components/MinutesExportView'
+import { SettingsGlossaryView } from './components/SettingsGlossaryView'
+import {
+  createDemoMeetings,
+  db,
+  initializeDatabaseIfEmpty,
+  loadAISettings,
+} from './db/database'
+import { usePWAInstall } from './hooks/usePWAInstall'
+import { hasConfiguredAIKey } from './services/aiService'
+import type {
+  AISettings,
+  ActiveTab,
+  AudioSegmentRecord,
+  GlossaryTerm,
+  Meeting,
+} from './types/meeting'
+import { generateId } from './utils/format'
+
+function createBlankMeeting(title = '新審查／工作會議'): Meeting {
+  const now = Date.now()
+  return {
+    id: generateId('mtg'),
+    title,
+    projectCode: '',
+    meetingType: '審查會議',
+    location: '',
+    dateStr: new Date().toISOString().slice(0, 10),
+    createdAt: now,
+    updatedAt: now,
+    durationSec: 0,
+    transcript: [],
+    questions: [],
+    summary: {
+      executiveSummary: '',
+      keyDecisions: [],
+      policyHighlights: [],
+      actionItems: [],
+      updatedAt: now,
+    },
+    referenceDocs: [],
+  }
+}
+
+export default function App() {
+  const [ready, setReady] = useState(false)
+  const [meetings, setMeetings] = useState<Meeting[]>([])
+  const [activeMeetingId, setActiveMeetingId] = useState<string>('')
+  const [audioSegments, setAudioSegments] = useState<AudioSegmentRecord[]>([])
+  const [glossary, setGlossary] = useState<GlossaryTerm[]>([])
+  const [settings, setSettings] = useState<AISettings>(() => loadAISettings())
+  const [activeTab, setActiveTab] = useState<ActiveTab>('live')
+  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [installModalOpen, setInstallModalOpen] = useState(false)
+  const [toastMsg, setToastMsg] = useState<string | null>(null)
+
+  const pwa = usePWAInstall()
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg)
+  }, [])
+
+  useEffect(() => {
+    if (!toastMsg) return
+    const timer = window.setTimeout(() => setToastMsg(null), 3800)
+    return () => window.clearTimeout(timer)
+  }, [toastMsg])
+
+  // Initial IndexedDB hydration
+  useEffect(() => {
+    let mounted = true
+    const boot = async () => {
+      await initializeDatabaseIfEmpty()
+      const allMeetings = await db.meetings.orderBy('updatedAt').reverse().toArray()
+      const allGlossary = await db.glossary.toArray()
+      if (!mounted) return
+      setMeetings(allMeetings)
+      setGlossary(allGlossary)
+      if (allMeetings.length > 0) {
+        setActiveMeetingId(allMeetings[0].id)
+      }
+      setReady(true)
+    }
+    void boot()
+    return () => {
+      mounted = false
+    }
+  }, [])
+
+  // Load audio segments for active meeting
+  useEffect(() => {
+    if (!activeMeetingId) {
+      setAudioSegments([])
+      return
+    }
+    let mounted = true
+    db.audioSegments
+      .where('meetingId')
+      .equals(activeMeetingId)
+      .sortBy('createdAt')
+      .then((list) => {
+        if (mounted) setAudioSegments(list)
+      })
+    return () => {
+      mounted = false
+    }
+  }, [activeMeetingId])
+
+  const activeMeeting = useMemo(
+    () => meetings.find((m) => m.id === activeMeetingId) || meetings[0] || null,
+    [meetings, activeMeetingId]
+  )
+
+  const pendingQuestionsCount = useMemo(
+    () => activeMeeting?.questions.filter((q) => q.status !== 'answered').length ?? 0,
+    [activeMeeting]
+  )
+
+  const handleUpdateActiveMeeting = useCallback(
+    (updater: (prev: Meeting) => Meeting) => {
+      setMeetings((prevList) => {
+        const targetId = activeMeetingId || prevList[0]?.id
+        if (!targetId) return prevList
+        return prevList.map((m) => {
+          if (m.id !== targetId) return m
+          const updated = updater(m)
+          void db.meetings.put(updated)
+          return updated
+        })
+      })
+    },
+    [activeMeetingId]
+  )
+
+  const handleCreateMeeting = async () => {
+    const fresh = createBlankMeeting(`會議紀錄 ${new Date().toLocaleDateString('zh-TW')}`)
+    await db.meetings.put(fresh)
+    setMeetings((prev) => [fresh, ...prev])
+    setActiveMeetingId(fresh.id)
+    setActiveTab('live')
+    setSidebarOpen(false)
+    showToast('已建立新會議，可立即錄音或匯入音檔！')
+  }
+
+  const handleCreateMeetingWithAudio = async (title: string, segment: AudioSegmentRecord) => {
+    const fresh = createBlankMeeting(title)
+    fresh.durationSec = segment.durationSec
+    const boundSeg: AudioSegmentRecord = { ...segment, meetingId: fresh.id }
+    await db.meetings.put(fresh)
+    await db.audioSegments.put(boundSeg)
+    setMeetings((prev) => [fresh, ...prev])
+    setActiveMeetingId(fresh.id)
+    setAudioSegments([boundSeg])
+  }
+
+  const handleDeleteMeeting = async (id: string) => {
+    await db.meetings.delete(id)
+    await db.audioSegments.where('meetingId').equals(id).delete()
+    setMeetings((prev) => {
+      const remaining = prev.filter((m) => m.id !== id)
+      if (remaining.length === 0) {
+        const fallback = createBlankMeeting()
+        void db.meetings.put(fallback)
+        setActiveMeetingId(fallback.id)
+        return [fallback]
+      }
+      if (activeMeetingId === id) {
+        setActiveMeetingId(remaining[0].id)
+      }
+      return remaining
+    })
+    showToast('已刪除該會議與對應音檔')
+  }
+
+  const handleImportBackup = async (importedMeetings: Meeting[], importedGlossary: GlossaryTerm[]) => {
+    await db.meetings.bulkPut(importedMeetings)
+    await db.glossary.bulkPut(importedGlossary)
+    const allMeetings = await db.meetings.orderBy('updatedAt').reverse().toArray()
+    const allGlossary = await db.glossary.toArray()
+    setMeetings(allMeetings)
+    setGlossary(allGlossary)
+    if (allMeetings[0]) setActiveMeetingId(allMeetings[0].id)
+  }
+
+  const handleResetDemos = async () => {
+    const demos = createDemoMeetings()
+    await db.meetings.bulkPut(demos)
+    const allMeetings = await db.meetings.orderBy('updatedAt').reverse().toArray()
+    setMeetings(allMeetings)
+    setActiveMeetingId(demos[0].id)
+    setActiveTab('live')
+    showToast('已重新載入兩組實務審查會議範例！')
+  }
+
+  const aiReady = hasConfiguredAIKey(settings)
+
+  if (!ready || !activeMeeting) {
+    return (
+      <div style={{ display: 'flex', height: '100dvh', alignItems: 'center', justifyContent: 'center', color: 'var(--ink-muted)' }}>
+        正在載入會析通本地資料庫...
+      </div>
+    )
+  }
+
+  return (
+    <div className="app-shell">
+      {/* Mobile Sidebar Overlay */}
+      <div
+        className={`sidebar-overlay ${sidebarOpen ? 'open' : ''}`}
+        onClick={() => setSidebarOpen(false)}
+      />
+
+      {/* Left Sidebar: Brand & Meeting List */}
+      <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="會議清單">
+        <div className="sidebar-brand">
+          <div className="brand-lockup">
+            <img src="./pwa-192x192.png" alt="會析通圖示" className="brand-logo" />
+            <div>
+              <div className="brand-title">會析通 MeetBrief</div>
+              <div className="brand-subtitle">即時轉譯 · 委員回覆助理</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="mobile-menu-btn"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="關閉選單"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="sidebar-actions">
+          <button
+            id="btn-new-meeting"
+            type="button"
+            className="btn btn-primary"
+            style={{ width: '100%' }}
+            onClick={handleCreateMeeting}
+          >
+            <Plus size={16} />
+            開啟新會議
+          </button>
+        </div>
+
+        <div className="sidebar-section-label">
+          <span>本地會議紀錄（{meetings.length}）</span>
+        </div>
+
+        <div className="meeting-list">
+          {meetings.map((m) => {
+            const pending = m.questions.filter((q) => q.status !== 'answered').length
+            const isActive = m.id === activeMeeting.id
+            return (
+              <div key={m.id} style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  className={`meeting-item ${isActive ? 'active' : ''}`}
+                  onClick={() => {
+                    setActiveMeetingId(m.id)
+                    setSidebarOpen(false)
+                  }}
+                >
+                  <div className="meeting-item-title">{m.title}</div>
+                  <div className="meeting-item-meta">
+                    <span>{m.dateStr}</span>
+                    <span>·</span>
+                    <span>{m.questions.length} 條意見</span>
+                    {pending > 0 && (
+                      <span style={{ color: 'var(--danger)', fontWeight: 600 }}>待回 {pending}</span>
+                    )}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="meeting-delete-btn"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    void handleDeleteMeeting(m.id)
+                  }}
+                  aria-label={`刪除 ${m.title}`}
+                  title="刪除此會議"
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            )
+          })}
+        </div>
+
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="ai-status-pill"
+            style={{ width: '100%', textAlign: 'left' }}
+            onClick={() => {
+              setActiveTab('settings')
+              setSidebarOpen(false)
+            }}
+          >
+            <span className={`status-dot ${aiReady ? 'ready' : 'local'}`} />
+            <span style={{ flex: 1, fontWeight: 600 }}>
+              {aiReady
+                ? `AI 已連線（${settings.provider === 'gemini' ? settings.geminiModel : settings.openaiModel}）`
+                : '本地離線模式（點擊填入 AI Key）'}
+            </span>
+          </button>
+
+          <button
+            id="btn-open-install-modal"
+            type="button"
+            className="btn btn-secondary btn-sm"
+            style={{ width: '100%' }}
+            onClick={() => setInstallModalOpen(true)}
+          >
+            <Download size={14} />
+            {pwa.isInstalled ? '已安裝為獨立 App' : '安裝到電腦／手機'}
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Shell */}
+      <div className="main-area">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button
+              type="button"
+              className="mobile-menu-btn"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="開啟會議清單"
+            >
+              <Menu size={18} />
+            </button>
+            <input
+              id="input-meeting-title"
+              aria-label="會議名稱"
+              className="meeting-title-input"
+              value={activeMeeting.title}
+              onChange={(e) =>
+                handleUpdateActiveMeeting((prev) => ({
+                  ...prev,
+                  title: e.target.value,
+                  updatedAt: Date.now(),
+                }))
+              }
+              placeholder="輸入會議名稱..."
+            />
+          </div>
+
+          <nav className="nav-tabs" aria-label="主要功能切換">
+            <button
+              id="tab-live"
+              type="button"
+              className={`nav-tab ${activeTab === 'live' ? 'active' : ''}`}
+              onClick={() => setActiveTab('live')}
+            >
+              <Mic size={15} />
+              會議現場
+              {pendingQuestionsCount > 0 && (
+                <span className="tab-badge">{pendingQuestionsCount}</span>
+              )}
+            </button>
+            <button
+              id="tab-import"
+              type="button"
+              className={`nav-tab ${activeTab === 'import' ? 'active' : ''}`}
+              onClick={() => setActiveTab('import')}
+            >
+              <FileAudio size={15} />
+              匯入音檔
+            </button>
+            <button
+              id="tab-minutes"
+              type="button"
+              className={`nav-tab ${activeTab === 'minutes' ? 'active' : ''}`}
+              onClick={() => setActiveTab('minutes')}
+            >
+              <FileText size={15} />
+              紀錄與匯出
+            </button>
+            <button
+              id="tab-settings"
+              type="button"
+              className={`nav-tab ${activeTab === 'settings' ? 'active' : ''}`}
+              onClick={() => setActiveTab('settings')}
+            >
+              <Settings size={15} />
+              設定與詞庫
+            </button>
+          </nav>
+
+          <div className="topbar-right">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setInstallModalOpen(true)}
+            >
+              <Download size={14} />
+              安裝 App
+            </button>
+          </div>
+        </header>
+
+        <main className="workspace-body">
+          {activeTab === 'live' && (
+            <LiveStudioView
+              meeting={activeMeeting}
+              audioSegments={audioSegments}
+              settings={settings}
+              glossary={glossary}
+              onUpdateMeeting={handleUpdateActiveMeeting}
+              onSegmentAdded={(seg) => setAudioSegments((prev) => [...prev, seg])}
+              onNotify={showToast}
+              onGoToImport={() => setActiveTab('import')}
+            />
+          )}
+
+          {activeTab === 'import' && (
+            <AudioImportView
+              meeting={activeMeeting}
+              audioSegments={audioSegments}
+              settings={settings}
+              glossary={glossary}
+              onUpdateMeeting={handleUpdateActiveMeeting}
+              onCreateMeetingWithAudio={handleCreateMeetingWithAudio}
+              onSegmentAdded={(seg) => setAudioSegments((prev) => [...prev, seg])}
+              onSegmentDeleted={(id) =>
+                setAudioSegments((prev) => prev.filter((item) => item.id !== id))
+              }
+              onNotify={showToast}
+              onGoToSettings={() => setActiveTab('settings')}
+            />
+          )}
+
+          {activeTab === 'minutes' && (
+            <MinutesExportView
+              meeting={activeMeeting}
+              settings={settings}
+              glossary={glossary}
+              onUpdateMeeting={handleUpdateActiveMeeting}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <SettingsGlossaryView
+              settings={settings}
+              glossary={glossary}
+              meetings={meetings}
+              onSettingsChange={setSettings}
+              onGlossaryChange={setGlossary}
+              onImportBackup={handleImportBackup}
+              onResetDemos={handleResetDemos}
+              onNotify={showToast}
+            />
+          )}
+        </main>
+
+        {/* Mobile Bottom Tab Bar */}
+        <nav className="mobile-bottom-nav" aria-label="行動版導覽列">
+          <button
+            type="button"
+            className={`mobile-nav-btn ${activeTab === 'live' ? 'active' : ''}`}
+            onClick={() => setActiveTab('live')}
+          >
+            <Mic size={19} />
+            <span>現場</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-nav-btn ${activeTab === 'import' ? 'active' : ''}`}
+            onClick={() => setActiveTab('import')}
+          >
+            <FileAudio size={19} />
+            <span>匯入音檔</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-nav-btn ${activeTab === 'minutes' ? 'active' : ''}`}
+            onClick={() => setActiveTab('minutes')}
+          >
+            <FileText size={19} />
+            <span>紀錄匯出</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-nav-btn ${activeTab === 'settings' ? 'active' : ''}`}
+            onClick={() => setActiveTab('settings')}
+          >
+            <Settings size={19} />
+            <span>設定詞庫</span>
+          </button>
+        </nav>
+      </div>
+
+      {/* PWA Cross-Platform Install Modal */}
+      {installModalOpen && (
+        <InstallModal
+          canDirectInstall={pwa.canDirectInstall}
+          isInstalled={pwa.isInstalled}
+          onDirectInstall={pwa.promptInstall}
+          onClose={() => setInstallModalOpen(false)}
+        />
+      )}
+
+      {/* Toast Notification */}
+      {toastMsg && (
+        <div className="toast" role="status">
+          <CheckCircle2 size={16} style={{ flexShrink: 0, color: '#6EE7B7' }} />
+          <span>{toastMsg}</span>
+        </div>
+      )}
+    </div>
+  )
+}
