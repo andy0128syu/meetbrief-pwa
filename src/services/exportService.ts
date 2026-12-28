@@ -474,3 +474,214 @@ export function exportFullBackupJson(meetings: Meeting[], glossary: GlossaryTerm
   const dateStr = new Date().toISOString().slice(0, 10)
   downloadBlob(blob, `議錄助手MeetBrief_本地備份_${dateStr}.json`)
 }
+
+function reviewerStatusLabel(status: string): string {
+  if (status === 'resolved') return '已獲回應'
+  if (status === 'asked') return '已提出'
+  return '待提出'
+}
+
+export function exportReviewerOpinionsToMarkdown(meeting: Meeting): void {
+  const inquiries = meeting.reviewerInquiries || []
+  const lines: string[] = []
+  lines.push(`# ${meeting.title} — 委員審查意見單`)
+  lines.push('')
+  lines.push(`- **計畫編號／標的**：${meeting.projectCode || '未填寫'}`)
+  lines.push(`- **審查類型**：${meeting.meetingType}`)
+  lines.push(`- **審查日期**：${meeting.dateStr}`)
+  lines.push(`- **地點**：${meeting.location || '未填寫'}`)
+  lines.push('')
+  lines.push('## 委員審查意見與簡報單位現場回應')
+  lines.push('')
+  lines.push('| 項次 | 分類／風險 | 對應頁碼／章節 | 書面／口頭依據 | 委員正式審查意見 | 簡報單位現場回應紀錄 | 狀態 |')
+  lines.push('| :---: | :---: | :--- | :--- | :--- | :--- | :---: |')
+
+  for (const item of inquiries) {
+    const esc = (s: string) => (s || '-').replace(/\|/g, '｜').replace(/\n/g, '<br/>')
+    lines.push(
+      `| ${item.orderNo} | ${item.category}（${item.severity}） | ${esc(item.pageRef)} | ${esc(item.evidenceGap)} | ${esc(item.formalComment || item.questionDraft)} | ${esc(item.presenterReply)} | ${reviewerStatusLabel(item.status)} |`
+    )
+  }
+
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  downloadBlob(blob, `${sanitizeFileName(meeting.title)}_委員審查意見單_${meeting.dateStr}.md`)
+}
+
+export function exportReviewerOpinionsToExcel(meeting: Meeting): void {
+  const wb = XLSX.utils.book_new()
+  const inquiries = meeting.reviewerInquiries || []
+
+  const rows = inquiries.map((item) => ({
+    項次: item.orderNo,
+    意見分類: item.category,
+    風險等級: item.severity,
+    來源: item.source === 'pre-review' ? '會前書面預審' : item.source === 'live-cross-check' ? '現場交叉比對' : '手動記疑點',
+    '對應頁碼／章節': item.pageRef || '-',
+    '書面／口頭依據與疑點': item.evidenceGap || '-',
+    現場口頭提問稿: item.questionDraft || '-',
+    委員正式審查意見: item.formalComment || '-',
+    簡報單位現場回應紀錄: item.presenterReply || '-',
+    狀態: reviewerStatusLabel(item.status),
+  }))
+
+  const ws = XLSX.utils.json_to_sheet(
+    rows.length ? rows : [{ 項次: 1, 意見分類: '一般疑問', 委員正式審查意見: '（尚無資料）' }]
+  )
+  ws['!cols'] = [
+    { wch: 6 },
+    { wch: 12 },
+    { wch: 10 },
+    { wch: 14 },
+    { wch: 20 },
+    { wch: 36 },
+    { wch: 42 },
+    { wch: 42 },
+    { wch: 36 },
+    { wch: 10 },
+  ]
+  XLSX.utils.book_append_sheet(wb, ws, '委員審查意見單')
+
+  const buffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  })
+  downloadBlob(blob, `${sanitizeFileName(meeting.title)}_委員審查意見單_${meeting.dateStr}.xlsx`)
+}
+
+export async function exportReviewerOpinionsToWord(meeting: Meeting): Promise<void> {
+  const inquiries = meeting.reviewerInquiries || []
+  const children: Array<Paragraph | Table> = []
+
+  children.push(
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      spacing: { after: 140 },
+      children: [
+        new TextRun({
+          text: `${meeting.title}`,
+          bold: true,
+          size: 32,
+          color: '1B4D7A',
+          font: FONT_FAMILY,
+        }),
+      ],
+    }),
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      spacing: { after: 240 },
+      children: [
+        new TextRun({
+          text: '審查委員審查意見單',
+          size: 24,
+          color: '4A5568',
+          font: FONT_FAMILY,
+        }),
+      ],
+    })
+  )
+
+  children.push(
+    new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      borders: TABLE_BORDERS,
+      rows: [
+        new TableRow({
+          children: [
+            new TableCell({
+              width: { size: 18, type: WidthType.PERCENTAGE },
+              shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
+              children: [cellParagraph('計畫編號／標的', true)],
+            }),
+            new TableCell({
+              width: { size: 32, type: WidthType.PERCENTAGE },
+              children: [cellParagraph(meeting.projectCode || '-')],
+            }),
+            new TableCell({
+              width: { size: 18, type: WidthType.PERCENTAGE },
+              shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
+              children: [cellParagraph('審查日期', true)],
+            }),
+            new TableCell({
+              width: { size: 32, type: WidthType.PERCENTAGE },
+              children: [cellParagraph(meeting.dateStr)],
+            }),
+          ],
+        }),
+        new TableRow({
+          children: [
+            new TableCell({
+              shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
+              children: [cellParagraph('會議類型', true)],
+            }),
+            new TableCell({ children: [cellParagraph(meeting.meetingType)] }),
+            new TableCell({
+              shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
+              children: [cellParagraph('會議地點', true)],
+            }),
+            new TableCell({ children: [cellParagraph(meeting.location || '-')] }),
+          ],
+        }),
+      ],
+    }),
+    new Paragraph({ spacing: { after: 220 }, children: [] })
+  )
+
+  const headers = [
+    { label: '項次', width: 7 },
+    { label: '分類／風險', width: 13 },
+    { label: '頁碼／章節', width: 15 },
+    { label: '委員正式審查意見', width: 37 },
+    { label: '簡報單位現場回應紀錄', width: 28 },
+  ]
+
+  const rows: TableRow[] = [
+    new TableRow({
+      tableHeader: true,
+      children: headers.map(
+        (h) =>
+          new TableCell({
+            width: { size: h.width, type: WidthType.PERCENTAGE },
+            shading: { fill: '1B4D7A', type: ShadingType.CLEAR },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { before: 80, after: 80 },
+                children: [
+                  new TextRun({ text: h.label, bold: true, size: 20, color: 'FFFFFF', font: FONT_FAMILY }),
+                ],
+              }),
+            ],
+          })
+      ),
+    }),
+  ]
+
+  for (const item of inquiries) {
+    const commentText = item.formalComment || item.questionDraft || '-'
+    const fullComment = item.evidenceGap ? `${commentText}\n（依據：${item.evidenceGap}）` : commentText
+    rows.push(
+      new TableRow({
+        children: [
+          new TableCell({ children: [cellParagraph(String(item.orderNo), true, AlignmentType.CENTER)] }),
+          new TableCell({ children: [cellParagraph(`${item.category}\n風險：${item.severity}`, false, AlignmentType.CENTER)] }),
+          new TableCell({ children: [cellParagraph(item.pageRef || '-')] }),
+          new TableCell({ children: [cellParagraph(fullComment)] }),
+          new TableCell({ children: [cellParagraph(item.presenterReply || '（待紀錄）')] }),
+        ],
+      })
+    )
+  }
+
+  children.push(
+    new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      borders: TABLE_BORDERS,
+      rows,
+    })
+  )
+
+  const doc = new Document({ sections: [{ properties: {}, children }] })
+  const blob = await Packer.toBlob(doc)
+  downloadBlob(blob, `${sanitizeFileName(meeting.title)}_委員審查意見單_${meeting.dateStr}.docx`)
+}
+

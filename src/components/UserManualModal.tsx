@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  ClipboardCheck,
   Download,
   FileAudio,
   FileText,
@@ -17,7 +18,7 @@ interface UserManualModalProps {
   onOpenInstallModal: () => void
 }
 
-type GuideSection = 'setup' | 'live' | 'speakers' | 'audio' | 'export'
+type GuideSection = 'setup' | 'live' | 'reviewer' | 'speakers' | 'audio' | 'export'
 
 export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModalProps) {
   const [section, setSection] = useState<GuideSection>('setup')
@@ -50,7 +51,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
               議錄助手 MeetBrief｜完整操作說明書
             </h2>
             <p className="card-subtitle">
-              純前端本地優先 PWA：所有錄音、逐字稿與個人 AI 金鑰只保存於本機裝置，不經第三方伺服器。
+              純前端本地優先 PWA：所有錄音、PDF 書面資料、逐字稿與個人 AI 金鑰只保存於本機裝置，不經第三方伺服器。
             </p>
           </div>
           <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
@@ -79,7 +80,15 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
             onClick={() => setSection('live')}
           >
             <Mic size={12} style={{ marginRight: 4, verticalAlign: -2 }} />
-            會議現場＆小抄
+            團隊現場＆小抄
+          </button>
+          <button
+            type="button"
+            className={`filter-pill ${section === 'reviewer' ? 'active' : ''}`}
+            onClick={() => setSection('reviewer')}
+          >
+            <ClipboardCheck size={12} style={{ marginRight: 4, verticalAlign: -2 }} />
+            審查委員模式
           </button>
           <button
             type="button"
@@ -103,7 +112,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
             onClick={() => setSection('export')}
           >
             <FileText size={12} style={{ marginRight: 4, verticalAlign: -2 }} />
-            對照表匯出＆FAQ
+            匯出＆FAQ
           </button>
         </div>
 
@@ -163,6 +172,33 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
               <li>點擊卡片內的 <strong>「生成回覆要點」</strong>，AI 會結合「事前參考資料＋團隊旁白線索」產出禮貌且具體的口頭回覆講稿，支援直接修改與一鍵「複製」。</li>
               <li>答完一題點擊右上角 <strong>「待回覆 → 已回覆」</strong>，頂部紅字待回覆數即時歸零，保證零漏答！</li>
             </ol>
+          </div>
+        )}
+
+        {section === 'reviewer' && (
+          <div className="manual-body">
+            <h3>1. 一鍵切換角色：專案團隊 ↔ 審查委員</h3>
+            <ul>
+              <li>點擊頂部標題列右側的 <strong>「專案團隊 ｜ 審查委員」</strong> 切換鈕，立即轉為委員審查介面（與團隊資料分開保存，隨時可互切不遺失）。</li>
+            </ul>
+
+            <h3>2. 會前：上傳 PDF 報告書／簡報 ＋ AI 書面預審</h3>
+            <ol>
+              <li>進入 <strong>「書面與意見單」</strong>（或會議現場點 <strong>「書面 PDF」</strong>），選擇文件類型（報告書／簡報／法規）並拖曳上傳 PDF（支援大型 PDF，自動透過 Gemini Files API 安全讀取並在分析後刪除暫存）。</li>
+              <li>點擊 <strong>「AI 書面預審（生成初審提問）」</strong>，系統會自動檢核 <strong>數據矛盾、法規過舊、架構缺漏、執行風險／經費效益</strong>，直接附頁碼與風險等級產出初審提問清單。</li>
+            </ol>
+
+            <h3>3. 會中：聆聽現場簡報 ＋ 交叉比對抓疑點</h3>
+            <ol>
+              <li>切回 <strong>「會議現場」</strong> 開啟錄音收錄簡報逐字稿，點上方 <strong>「AI 比對報告＆產出提問」</strong>，自動比對口頭說法與書面 PDF 的落差。</li>
+              <li>也可點逐字稿右上角 <strong>「標記疑點提問」</strong>，或在左下角輸入後點 <strong>「記疑點」</strong> 立即建立提問卡。</li>
+              <li>每張提問卡提供 <strong>「現場口頭提問稿」</strong>（可按 <strong>「AI 潤飾提問稿」</strong> 與複製），狀態可依序點擊切換 <code>待提出 → 已提出 → 已獲回應</code>，並在底部記下簡報單位的現場回應。</li>
+            </ol>
+
+            <h3>4. 會後：線上編修 ＆ 匯出正式「委員審查意見單」</h3>
+            <ul>
+              <li>在 <strong>「書面與意見單」</strong> 可直接編輯每條正式審查意見與簡報回應，一鍵離線匯出標準 <strong>Word (.docx)</strong>、<strong>Excel (.xlsx)</strong> 與 <strong>Markdown (.md)</strong> 委員審查意見單！</li>
+            </ul>
           </div>
         )}
 

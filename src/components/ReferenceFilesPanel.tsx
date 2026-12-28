@@ -1,0 +1,321 @@
+import {
+  Download,
+  FileSearch,
+  FileText,
+  Loader2,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react'
+import { useRef, useState } from 'react'
+import { db } from '../db/database'
+import type {
+  AISettings,
+  GlossaryTerm,
+  Meeting,
+  ReferenceDocKind,
+  ReferenceFileRecord,
+} from '../types/meeting'
+import { hasConfiguredAIKey, runPreMeetingPDFReview } from '../services/aiService'
+import { formatFileSize, generateId } from '../utils/format'
+
+interface ReferenceFilesPanelProps {
+  meeting: Meeting
+  referenceFiles: ReferenceFileRecord[]
+  settings: AISettings
+  glossary: GlossaryTerm[]
+  isReviewerMode: boolean
+  onReferenceFileAdded: (file: ReferenceFileRecord) => void
+  onReferenceFileDeleted: (id: string) => void
+  onUpdateMeeting: (updater: (prev: Meeting) => Meeting) => void
+  onNotify: (msg: string) => void
+  onGoToLive?: () => void
+}
+
+const DOC_KINDS: ReferenceDocKind[] = ['報告書', '簡報', '法規／附錄', '其他資料']
+
+export function ReferenceFilesPanel({
+  meeting,
+  referenceFiles,
+  settings,
+  glossary,
+  isReviewerMode,
+  onReferenceFileAdded,
+  onReferenceFileDeleted,
+  onUpdateMeeting,
+  onNotify,
+  onGoToLive,
+}: ReferenceFilesPanelProps) {
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const [docKind, setDocKind] = useState<ReferenceDocKind>('報告書')
+  const [isDragging, setIsDragging] = useState(false)
+  const [isAuditing, setIsAuditing] = useState(false)
+  const [progressStage, setProgressStage] = useState('')
+  const [progressPercent, setProgressPercent] = useState(0)
+  const [auditError, setAuditError] = useState<string | null>(null)
+
+  const handleFiles = async (files: FileList | File[]) => {
+    const arr = Array.from(files)
+    if (!arr.length) return
+    let added = 0
+    for (const f of arr) {
+      const lower = f.name.toLowerCase()
+      const isTextLike = /\.(txt|md|csv|json)$/.test(lower)
+      if (isTextLike) {
+        const text = await f.text()
+        if (text.trim()) {
+          onUpdateMeeting((prev) => ({
+            ...prev,
+            referenceDocs: [
+              ...prev.referenceDocs,
+              {
+                id: generateId('ref'),
+                title: `[${docKind}] ${f.name}`,
+                content: text.slice(0, 20000),
+                addedAt: Date.now(),
+              },
+            ],
+            updatedAt: Date.now(),
+          }))
+          added += 1
+        }
+        continue
+      }
+
+      const mime = f.type || (lower.endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream')
+      const record: ReferenceFileRecord = {
+        id: generateId('rf'),
+        meetingId: meeting.id,
+        fileName: f.name,
+        mimeType: mime,
+        docKind,
+        sizeBytes: f.size,
+        createdAt: Date.now(),
+        blob: f,
+      }
+      await db.referenceFiles.put(record)
+      onReferenceFileAdded(record)
+      added += 1
+    }
+    if (added > 0) {
+      onNotify(`已上傳 ${added} 份書面參考檔案（存於本機 IndexedDB）`)
+    }
+  }
+
+  const handlePreReview = async () => {
+    setAuditError(null)
+    setIsAuditing(true)
+    setProgressStage('準備書面報告書與簡報資料...')
+    setProgressPercent(10)
+    try {
+      const { inquiries, usedLocalFallback } = await runPreMeetingPDFReview({
+        meeting,
+        referenceFiles,
+        settings,
+        glossary,
+        onProgress: (stage, pct) => {
+          setProgressStage(stage)
+          setProgressPercent(pct)
+        },
+      })
+
+      onUpdateMeeting((prev) => {
+        const existing = prev.reviewerInquiries || []
+        const merged = [
+          ...existing,
+          ...inquiries.map((item, idx) => ({ ...item, orderNo: existing.length + idx + 1 })),
+        ]
+        return {
+          ...prev,
+          roleMode: 'reviewer',
+          reviewerInquiries: merged,
+          updatedAt: Date.now(),
+        }
+      })
+
+      onNotify(
+        usedLocalFallback
+          ? `已建立 ${inquiries.length} 項本地初審檢核項目（填入免費 Gemini API Key 即可精讀整份 PDF 報告書抓漏）`
+          : `AI 書面預審完成！已產出 ${inquiries.length} 條初審提問與頁碼依據。`
+      )
+      if (onGoToLive) onGoToLive()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '書面預審失敗'
+      setAuditError(msg)
+      onNotify(msg)
+    } finally {
+      setIsAuditing(false)
+      setProgressStage('')
+      setProgressPercent(0)
+    }
+  }
+
+  const handleDownload = (rf: ReferenceFileRecord) => {
+    const url = URL.createObjectURL(rf.blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = rf.fileName
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  const handleDelete = async (id: string) => {
+    await db.referenceFiles.delete(id)
+    onReferenceFileDeleted(id)
+    onNotify('已移除此書面參考檔案')
+  }
+
+  return (
+    <section className="surface-card">
+      <div className="card-header">
+        <div>
+          <h2 className="card-title">
+            <FileSearch size={18} />
+            {isReviewerMode
+              ? '書面審查資料夾（PDF 報告書／簡報 ＋ 會前 AI 預審）'
+              : '書面參考檔案（PDF 報告書／簡報／文字檔）'}
+          </h2>
+          <p className="card-subtitle">
+            {isReviewerMode
+              ? '上傳廠商提送的報告書 PDF 或簡報 PDF，會前即可點「AI 書面預審」先列出初審提問，開會中更可與現場口頭簡報即時交叉比對抓漏！'
+              : '上傳計畫書 PDF 或簡報 PDF 作為本案背景知識，檔案僅保存在本機瀏覽器中。'}
+          </p>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <select
+            aria-label="檔案類型"
+            className="select-inline"
+            value={docKind}
+            onChange={(e) => setDocKind(e.target.value as ReferenceDocKind)}
+          >
+            {DOC_KINDS.map((k) => (
+              <option key={k} value={k}>
+                歸類：{k}
+              </option>
+            ))}
+          </select>
+
+          <button
+            id="btn-run-pdf-prereview"
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={handlePreReview}
+            disabled={isAuditing || (referenceFiles.length === 0 && meeting.referenceDocs.length === 0)}
+          >
+            {isAuditing ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+            {hasConfiguredAIKey(settings) ? 'AI 書面預審（生成初審提問）' : '建立本地預審清單'}
+          </button>
+        </div>
+      </div>
+
+      <input
+        ref={inputRef}
+        id="input-reference-pdfs"
+        type="file"
+        accept=".pdf,.txt,.md,.csv,.json,application/pdf"
+        multiple
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          if (e.target.files) void handleFiles(e.target.files)
+          e.target.value = ''
+        }}
+      />
+
+      <div
+        className={`dropzone ${isDragging ? 'dragging' : ''}`}
+        style={{ padding: '22px 18px', marginBottom: 14 }}
+        onClick={() => inputRef.current?.click()}
+        onDragOver={(e) => {
+          e.preventDefault()
+          setIsDragging(true)
+        }}
+        onDragLeave={() => setIsDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault()
+          setIsDragging(false)
+          if (e.dataTransfer.files) void handleFiles(e.dataTransfer.files)
+        }}
+      >
+        <Upload size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
+        <div style={{ fontSize: 14.5, fontWeight: 700, color: 'var(--ink-primary)' }}>
+          拖曳 PDF 報告書／簡報到此處，或點擊選擇檔案（支援同時上傳多份）
+        </div>
+        <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 3 }}>
+          支援 .pdf（Gemini 原生讀取圖表與頁碼，最高 2GB）與 .txt / .md / .csv 文字檔
+        </div>
+      </div>
+
+      {isAuditing && (
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
+            <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Loader2 size={14} className="spin" />
+              {progressStage}
+            </span>
+            <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{progressPercent}%</span>
+          </div>
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${progressPercent}%` }} />
+          </div>
+        </div>
+      )}
+
+      {auditError && (
+        <div
+          className="notice-banner error"
+          style={{ marginBottom: 14, justifyContent: 'space-between', alignItems: 'flex-start' }}
+        >
+          <div style={{ flex: 1, wordBreak: 'break-word' }}>{auditError}</div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs"
+            style={{ color: 'var(--danger)' }}
+            onClick={() => setAuditError(null)}
+          >
+            關閉
+          </button>
+        </div>
+      )}
+
+      {referenceFiles.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {referenceFiles.map((rf) => (
+            <div key={rf.id} className="audio-segment-row" style={{ padding: '10px 12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 180, flex: 1 }}>
+                <FileText size={18} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>{rf.fileName}</div>
+                  <div style={{ fontSize: 12, color: 'var(--ink-muted)', display: 'flex', gap: 8 }}>
+                    <span className="cat-badge">{rf.docKind}</span>
+                    <span>{formatFileSize(rf.sizeBytes)}</span>
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => handleDownload(rf)}
+                >
+                  <Download size={13} />
+                  下載
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => handleDelete(rf.id)}
+                  aria-label={`移除 ${rf.fileName}`}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}

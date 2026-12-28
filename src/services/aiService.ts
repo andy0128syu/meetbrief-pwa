@@ -8,6 +8,10 @@ import type {
   Participant,
   QuestionCategory,
   ReferenceDoc,
+  ReferenceFileRecord,
+  ReviewSeverity,
+  ReviewerCategory,
+  ReviewerInquiry,
   SpeakerRole,
   TranscriptEntry,
 } from '../types/meeting'
@@ -889,3 +893,462 @@ ${transcriptBlock.slice(0, 24000) || '（尚無）'}
     usedLocalFallback: false,
   }
 }
+
+// =========================================================================
+// REVIEWER MODE AI ENGINE (審查委員模式：書面預審 ＋ 現場口頭vs書面交叉比對)
+// =========================================================================
+
+function normalizeReviewerCategory(cat?: string): ReviewerCategory {
+  const valid: ReviewerCategory[] = [
+    '數據矛盾',
+    '法規過舊',
+    '架構缺漏',
+    '執行風險',
+    '經費效益',
+    '設計合理性',
+    '一般疑問',
+  ]
+  if (cat && valid.includes(cat as ReviewerCategory)) return cat as ReviewerCategory
+  return '一般疑問'
+}
+
+function normalizeSeverity(sev?: string): ReviewSeverity {
+  if (sev === '高' || sev === '中' || sev === '低') return sev
+  return '中'
+}
+
+interface ReviewerAIResponse {
+  inquiries?: Array<{
+    timestampSec?: number
+    category?: string
+    severity?: string
+    pageRef?: string
+    evidenceGap?: string
+    questionDraft?: string
+    formalComment?: string
+  }>
+}
+
+async function prepareReferencePartsForGemini(
+  apiKey: string,
+  referenceFiles: ReferenceFileRecord[],
+  onProgress?: AudioProgressCallback
+): Promise<{ parts: Array<Record<string, unknown>>; uploadedFileNames: string[] }> {
+  const parts: Array<Record<string, unknown>> = []
+  const uploadedFileNames: string[] = []
+
+  for (let i = 0; i < referenceFiles.length; i += 1) {
+    const rf = referenceFiles[i]
+    const mime = rf.mimeType || 'application/pdf'
+    const progressBase = 15 + Math.round((i / Math.max(1, referenceFiles.length)) * 40)
+
+    if (rf.blob.size <= 10 * 1024 * 1024) {
+      onProgress?.(`讀取書面資料 (${i + 1}/${referenceFiles.length})：${rf.fileName}...`, progressBase)
+      const base64 = await blobToBase64(rf.blob)
+      parts.push({ inlineData: { mimeType: mime, data: base64 } })
+    } else {
+      onProgress?.(`上傳大型 PDF (${i + 1}/${referenceFiles.length})：${rf.fileName}...`, progressBase)
+      const uploaded = await uploadToGeminiFilesAPI(apiKey, rf.blob, mime, rf.fileName, onProgress)
+      uploadedFileNames.push(uploaded.name)
+      parts.push({ fileData: { mimeType: mime, fileUri: uploaded.uri } })
+    }
+  }
+
+  return { parts, uploadedFileNames }
+}
+
+function cleanupGeminiFiles(apiKey: string, fileNames: string[]): void {
+  for (const name of fileNames) {
+    fetch(`https://generativelanguage.googleapis.com/v1beta/${name}`, {
+      method: 'DELETE',
+      headers: { 'x-goog-api-key': apiKey },
+    }).catch(() => {})
+  }
+}
+
+export async function runPreMeetingPDFReview(params: {
+  meeting: Meeting
+  referenceFiles: ReferenceFileRecord[]
+  settings: AISettings
+  glossary: GlossaryTerm[]
+  onProgress?: AudioProgressCallback
+}): Promise<{ inquiries: ReviewerInquiry[]; usedLocalFallback: boolean }> {
+  const { meeting, referenceFiles, settings, glossary, onProgress } = params
+
+  if (!referenceFiles.length && !meeting.referenceDocs.length) {
+    throw new Error('請先上傳至少一份 PDF 報告書／簡報，或在「事前參考資料」貼上書面重點後再執行書面預審。')
+  }
+
+  if (!hasConfiguredAIKey(settings)) {
+    const baseOrder = (meeting.reviewerInquiries || []).length + 1
+    const docNames = [
+      ...referenceFiles.map((f) => `${f.docKind}《${f.fileName}》`),
+      ...meeting.referenceDocs.map((d) => `《${d.title}》`),
+    ].join('、')
+    return {
+      inquiries: [
+        {
+          id: generateId('ri'),
+          orderNo: baseOrder,
+          timestampSec: 0,
+          source: 'pre-review',
+          category: '數據矛盾',
+          severity: '高',
+          pageRef: '摘要與內文數據表',
+          evidenceGap: `本地離線模式已建立預審檢核範本（參考檔案：${docNames}）；填入免費 Gemini API Key 即可自動精讀 PDF 內頁抓漏。`,
+          questionDraft: '第一點，請簡報單位確認報告書摘要數據、評估表分數與內文各章節統計表格是否完全一致。',
+          formalComment: '請檢核報告書前後章節數據、評估指標與附表是否一致，如有誤植請一併修正。',
+          presenterReply: '',
+          status: 'to-ask',
+          createdAt: Date.now(),
+        },
+        {
+          id: generateId('ri'),
+          orderNo: baseOrder + 1,
+          timestampSec: 0,
+          source: 'pre-review',
+          category: '法規過舊',
+          severity: '中',
+          pageRef: '法令依據章節',
+          evidenceGap: '建議核對全書引用法規與設計規範是否為 113～115 年最新版本。',
+          questionDraft: '第二點，請確認本案引用之相關交通與工程法規標準是否皆已更新至最新修訂版本。',
+          formalComment: '請全面檢視報告書引用之法令與設計規範年份，並更新為現行最新版本。',
+          presenterReply: '',
+          status: 'to-ask',
+          createdAt: Date.now() + 1,
+        },
+      ],
+      usedLocalFallback: true,
+    }
+  }
+
+  const existingList = (meeting.reviewerInquiries || [])
+    .map((ri) => `#${ri.orderNo} [${ri.category}] (${ri.pageRef}): ${ri.formalComment}`)
+    .join('\n')
+
+  const fileManifest = referenceFiles
+    .map((f, i) => `${i + 1}. [${f.docKind}] ${f.fileName}`)
+    .join('\n')
+
+  const prompt = `你現在的角色是「台灣資深工程／交通／城鄉規劃審查委員」的專業幕僚，正在開會前幫委員精讀廠商提送的書面報告書與簡報，產出銳利、專業、有建設性的「書面初審提問清單」（使用繁體中文台灣用語）。
+
+【審查案件】${meeting.title}（案號：${meeting.projectCode || '未填'}，類型：${meeting.meetingType}）
+【本次上傳的書面附件】
+${fileManifest || '（僅文字參考資料）'}
+【已建立的審查意見（請勿重複相同項目）】
+${existingList || '（尚無）'}
+${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
+
+請從以下 4 大專業雷達深度檢視書面資料，產出 5～8 條最具價值的審查疑問：
+1. 【數據矛盾】：前後頁數值、表格、評估表總分、交通量服務水準或經費加總是否互相打架。
+2. 【法規過舊】：引用之法規、設置規則、審核要點是否仍停留在舊年度（應留意現行最新 113～115 年修訂版）。
+3. 【架構缺漏】：是否漏列必要章節標題、預期效益量化指標、短／中／長期推動期程、或上位計畫（如國土空間發展策略）銜接說明。
+4. 【執行風險／經費效益／設計合理性】：用地取得、拆遷、跨河／橋梁安全、維管權責分工或分期經費控管有無盲點。
+
+請嚴格回傳 JSON：
+{
+  "inquiries": [
+    {
+      "category": "數據矛盾|法規過舊|架構缺漏|執行風險|經費效益|設計合理性|一般疑問",
+      "severity": "高|中|低",
+      "pageRef": "精確標註對應頁碼或章節（例如：報告書 P.9、評估表）",
+      "evidenceGap": "簡明指出書面資料中發現的具體問題、矛盾或漏失點",
+      "questionDraft": "適合委員在審查會現場直接照唸的口頭提問稿（條理分明、語氣專業且具建設性，2-4句）",
+      "formalComment": "適合填入正式「委員審查意見單」的書面審查意見（精煉正式，1-3句）"
+    }
+  ]
+}`
+
+  if (settings.provider === 'gemini') {
+    const apiKey = settings.geminiApiKey.trim()
+    const model = settings.geminiModel || DEFAULT_GEMINI_MODEL
+    const { parts, uploadedFileNames } = await prepareReferencePartsForGemini(
+      apiKey,
+      referenceFiles,
+      onProgress
+    )
+    try {
+      onProgress?.('AI 委員幕僚正在精讀報告書與簡報、交叉核對數據與法規...', 68)
+      const res = await postGeminiGenerateContent(
+        apiKey,
+        model,
+        {
+          contents: [{ role: 'user', parts: [...parts, { text: prompt }] }],
+          generationConfig: {
+            temperature: 0.25,
+            responseMimeType: 'application/json',
+          },
+        },
+        'Gemini 書面預審失敗'
+      )
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+      }
+      const rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+      onProgress?.('彙整條列式初審提問清單...', 92)
+      const parsed = safeParseJson<ReviewerAIResponse>(rawText)
+      const startOrder = (meeting.reviewerInquiries || []).length + 1
+      const now = Date.now()
+
+      return {
+        inquiries: (parsed.inquiries || []).map((item, idx) => ({
+          id: generateId('ri'),
+          orderNo: startOrder + idx,
+          timestampSec: 0,
+          source: 'pre-review',
+          category: normalizeReviewerCategory(item.category),
+          severity: normalizeSeverity(item.severity),
+          pageRef: item.pageRef || '',
+          evidenceGap: applyGlossaryCorrections(item.evidenceGap || '', glossary),
+          questionDraft: applyGlossaryCorrections(item.questionDraft || '', glossary),
+          formalComment: applyGlossaryCorrections(item.formalComment || '', glossary),
+          presenterReply: '',
+          status: 'to-ask',
+          createdAt: now + idx,
+        })),
+        usedLocalFallback: false,
+      }
+    } finally {
+      cleanupGeminiFiles(apiKey, uploadedFileNames)
+    }
+  } else {
+    if (referenceFiles.length > 0 && !meeting.referenceDocs.length) {
+      throw new Error('OpenAI 相容模式暫不支援直傳 PDF 檔案，請切換為 Google Gemini API（免費），或將重點文字貼入「事前參考資料」。')
+    }
+    onProgress?.('AI 正在分析文字參考資料...', 60)
+    const raw = await callOpenAICompatibleText(settings, prompt, true)
+    const parsed = safeParseJson<ReviewerAIResponse>(raw)
+    const startOrder = (meeting.reviewerInquiries || []).length + 1
+    const now = Date.now()
+    return {
+      inquiries: (parsed.inquiries || []).map((item, idx) => ({
+        id: generateId('ri'),
+        orderNo: startOrder + idx,
+        timestampSec: 0,
+        source: 'pre-review',
+        category: normalizeReviewerCategory(item.category),
+        severity: normalizeSeverity(item.severity),
+        pageRef: item.pageRef || '',
+        evidenceGap: applyGlossaryCorrections(item.evidenceGap || '', glossary),
+        questionDraft: applyGlossaryCorrections(item.questionDraft || '', glossary),
+        formalComment: applyGlossaryCorrections(item.formalComment || '', glossary),
+        presenterReply: '',
+        status: 'to-ask',
+        createdAt: now + idx,
+      })),
+      usedLocalFallback: false,
+    }
+  }
+}
+
+export async function crossCheckLivePresentationForReviewer(params: {
+  meeting: Meeting
+  referenceFiles: ReferenceFileRecord[]
+  settings: AISettings
+  glossary: GlossaryTerm[]
+  onProgress?: AudioProgressCallback
+}): Promise<{ inquiries: ReviewerInquiry[]; usedLocalFallback: boolean }> {
+  const { meeting, referenceFiles, settings, glossary, onProgress } = params
+
+  if (!meeting.transcript.length) {
+    throw new Error('尚未有現場簡報逐字稿。若要在開會前先看書面檔案提問，請點「AI 書面預審」。')
+  }
+
+  if (!hasConfiguredAIKey(settings)) {
+    const existingTs = new Set((meeting.reviewerInquiries || []).map((r) => r.timestampSec))
+    const suspectPattern = /(預計|估計|大概|可能|尚未|還沒有|還沒|經費|預算|分|等級|用地|拆遷|法規|版本|安全|交通量|成效|期程)/
+    const baseOrder = (meeting.reviewerInquiries || []).length + 1
+    const out: ReviewerInquiry[] = []
+    let idx = 0
+
+    for (const t of meeting.transcript) {
+      if (existingTs.has(t.timestampSec) || t.text.trim().length < 10) continue
+      if (!suspectPattern.test(t.text)) continue
+      const clean = applyGlossaryCorrections(t.text.trim(), glossary)
+      out.push({
+        id: generateId('ri'),
+        orderNo: baseOrder + idx,
+        timestampSec: t.timestampSec,
+        source: 'live-cross-check',
+        category: /經費|預算/.test(clean)
+          ? '經費效益'
+          : /法規|版本/.test(clean)
+            ? '法規過舊'
+            : /用地|拆遷|尚未|還沒/.test(clean)
+              ? '執行風險'
+              : '數據矛盾',
+        severity: '中',
+        pageRef: `簡報時間 ${formatTimecode(t.timestampSec)}`,
+        evidenceGap: `簡報口頭提及：「${clean.slice(0, 75)}${clean.length > 75 ? '…' : ''}」— 建議核對書面報告書佐證依據。`,
+        questionDraft: `針對簡報單位剛才（${formatTimecode(t.timestampSec)}）提到「${clean.slice(0, 36)}」部分，請問書面報告書的具體佐證數據與後續執行風險控管為何？`,
+        formalComment: `請就簡報口頭說明之「${clean.slice(0, 40)}」補充具體量化佐證資料並確認與書面報告書一致。`,
+        presenterReply: '',
+        status: 'to-ask',
+        createdAt: Date.now() + idx,
+      })
+      idx += 1
+      if (idx >= 5) break
+    }
+    return { inquiries: out, usedLocalFallback: true }
+  }
+
+  const transcriptBlock = meeting.transcript
+    .map((t) => `[${formatTimecode(t.timestampSec)} | sec=${t.timestampSec}] ${t.speaker}(${t.role}): ${t.text}`)
+    .join('\n')
+
+  const existingList = (meeting.reviewerInquiries || [])
+    .map((ri) => `#${ri.orderNo} [${ri.category}] (${ri.pageRef}): ${ri.formalComment}`)
+    .join('\n')
+
+  const prompt = `你現在是「台灣資深審查委員」的現場審查幕僚。
+委員正在聽簡報單位進行現場口頭簡報，同時手邊有對方提送的書面報告書／簡報資料。
+請你**交叉比對「現場口頭報告逐字稿」與「書面附件／參考資料」**，幫委員即時抓出值得現場追問的疑點！
+
+【審查案件】${meeting.title}（${meeting.meetingType}）
+【已建立的審查意見（請勿重複提出相同疑點）】
+${existingList || '（尚無）'}
+${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
+【現場簡報逐字稿】
+${transcriptBlock.slice(0, 22000)}
+
+請重點抓取以下 4 類高品質現場提問（3～6 條最犀利、最關鍵即可）：
+1. **言書不一致（數據矛盾）**：口頭講的數據、進度、結論，與書面 PDF／參考資料記載不同。
+2. **輕描淡寫或迴避的執行風險**：例如口頭說「原則可行」「預計協調」，卻沒說明用地取得、經費來源、維管單位或期程瓶頸。
+3. **法規標準與架構漏失**：口頭報告未交代上位計畫銜接、法規更新或量化效益。
+4. **追問驗證**：針對剛才現場報告關鍵論點提出具體追問。
+
+請嚴格回傳 JSON：
+{
+  "inquiries": [
+    {
+      "timestampSec": 對應逐字稿秒數整數,
+      "category": "數據矛盾|法規過舊|架構缺漏|執行風險|經費效益|設計合理性|一般疑問",
+      "severity": "高|中|低",
+      "pageRef": "對應書面頁碼或簡報章節（若無書面則標示簡報主題）",
+      "evidenceGap": "明確對照『口頭說法 vs. 書面記載／疑點依據』",
+      "questionDraft": "輪到委員發言時可直接照唸的提問發言稿（禮貌、犀利、有條理，2-4句）",
+      "formalComment": "適合填入正式「委員審查意見單」的精煉書面意見"
+    }
+  ]
+}`
+
+  if (settings.provider === 'gemini') {
+    const apiKey = settings.geminiApiKey.trim()
+    const model = settings.geminiModel || DEFAULT_GEMINI_MODEL
+    const { parts, uploadedFileNames } = await prepareReferencePartsForGemini(
+      apiKey,
+      referenceFiles,
+      onProgress
+    )
+    try {
+      onProgress?.('AI 正在交叉比對現場口頭報告與書面 PDF 資料...', 72)
+      const res = await postGeminiGenerateContent(
+        apiKey,
+        model,
+        {
+          contents: [{ role: 'user', parts: [...parts, { text: prompt }] }],
+          generationConfig: {
+            temperature: 0.25,
+            responseMimeType: 'application/json',
+          },
+        },
+        'Gemini 現場交叉比對失敗'
+      )
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+      }
+      const rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+      const parsed = safeParseJson<ReviewerAIResponse>(rawText)
+      const startOrder = (meeting.reviewerInquiries || []).length + 1
+      const now = Date.now()
+      return {
+        inquiries: (parsed.inquiries || []).map((item, idx) => ({
+          id: generateId('ri'),
+          orderNo: startOrder + idx,
+          timestampSec: Math.max(0, Math.round(item.timestampSec || 0)),
+          source: 'live-cross-check',
+          category: normalizeReviewerCategory(item.category),
+          severity: normalizeSeverity(item.severity),
+          pageRef: item.pageRef || '',
+          evidenceGap: applyGlossaryCorrections(item.evidenceGap || '', glossary),
+          questionDraft: applyGlossaryCorrections(item.questionDraft || '', glossary),
+          formalComment: applyGlossaryCorrections(item.formalComment || '', glossary),
+          presenterReply: '',
+          status: 'to-ask',
+          createdAt: now + idx,
+        })),
+        usedLocalFallback: false,
+      }
+    } finally {
+      cleanupGeminiFiles(apiKey, uploadedFileNames)
+    }
+  } else {
+    const raw = await callOpenAICompatibleText(settings, prompt, true)
+    const parsed = safeParseJson<ReviewerAIResponse>(raw)
+    const startOrder = (meeting.reviewerInquiries || []).length + 1
+    const now = Date.now()
+    return {
+      inquiries: (parsed.inquiries || []).map((item, idx) => ({
+        id: generateId('ri'),
+        orderNo: startOrder + idx,
+        timestampSec: Math.max(0, Math.round(item.timestampSec || 0)),
+        source: 'live-cross-check',
+        category: normalizeReviewerCategory(item.category),
+        severity: normalizeSeverity(item.severity),
+        pageRef: item.pageRef || '',
+        evidenceGap: applyGlossaryCorrections(item.evidenceGap || '', glossary),
+        questionDraft: applyGlossaryCorrections(item.questionDraft || '', glossary),
+        formalComment: applyGlossaryCorrections(item.formalComment || '', glossary),
+        presenterReply: '',
+        status: 'to-ask',
+        createdAt: now + idx,
+      })),
+      usedLocalFallback: false,
+    }
+  }
+}
+
+export async function polishReviewerInquiry(params: {
+  inquiry: ReviewerInquiry
+  meeting: Meeting
+  settings: AISettings
+  glossary: GlossaryTerm[]
+}): Promise<{ questionDraft: string; formalComment: string; usedLocalFallback: boolean }> {
+  const { inquiry, meeting, settings, glossary } = params
+
+  if (!hasConfiguredAIKey(settings)) {
+    const pagePart = inquiry.pageRef ? `針對「${inquiry.pageRef}」，` : ''
+    const base = inquiry.evidenceGap || inquiry.questionDraft || '本項內容'
+    return {
+      questionDraft: `第 ${inquiry.orderNo} 點，${pagePart}請簡報單位進一步說明：${base}，後續預計如何修正與佐證？`,
+      formalComment: `${pagePart}請針對「${base.slice(0, 60)}」詳加檢核並補充量化說明與修正佐證。`,
+      usedLocalFallback: true,
+    }
+  }
+
+  const prompt = `你是台灣資深公部門審查委員的專業撰稿幕僚。請把委員隨手記下的疑問重點，潤飾成：
+1. questionDraft：適合委員在審查會議上直接口頭提問的發言稿（語氣專業、犀利卻有建設性，點出關鍵要害，2-4 句）。
+2. formalComment：適合填入正式「委員審查意見單」的精煉書面意見（1-3 句）。
+
+【審查案件】${meeting.title}
+【分類／風險】${inquiry.category}（風險：${inquiry.severity}）
+【頁碼／章節】${inquiry.pageRef || '未指定'}
+【書面／口頭依據與疑點】${inquiry.evidenceGap || '無'}
+【委員原始筆記】${inquiry.questionDraft || inquiry.formalComment || '無'}
+${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
+
+請僅回傳 JSON：
+{
+  "questionDraft": "...",
+  "formalComment": "..."
+}`
+
+  const raw = await callLLMText(settings, prompt, true)
+  const parsed = safeParseJson<{ questionDraft?: string; formalComment?: string }>(raw)
+  return {
+    questionDraft: parsed.questionDraft || inquiry.questionDraft,
+    formalComment: parsed.formalComment || inquiry.formalComment,
+    usedLocalFallback: false,
+  }
+}
+

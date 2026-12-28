@@ -1,6 +1,8 @@
 import {
   BookOpen,
+  Briefcase,
   CheckCircle2,
+  ClipboardCheck,
   Download,
   FileAudio,
   FileText,
@@ -31,13 +33,15 @@ import { hasConfiguredAIKey } from './services/aiService'
 import type {
   AISettings,
   ActiveTab,
+  AppRoleMode,
   AudioSegmentRecord,
   GlossaryTerm,
   Meeting,
+  ReferenceFileRecord,
 } from './types/meeting'
 import { generateId } from './utils/format'
 
-function createBlankMeeting(title = '新審查／工作會議'): Meeting {
+function createBlankMeeting(title = '新審查／工作會議', roleMode: AppRoleMode = 'team'): Meeting {
   const now = Date.now()
   return {
     id: generateId('mtg'),
@@ -49,10 +53,12 @@ function createBlankMeeting(title = '新審查／工作會議'): Meeting {
     createdAt: now,
     updatedAt: now,
     durationSec: 0,
+    roleMode,
     expectedParticipantCount: DEFAULT_PARTICIPANTS.length,
     participants: DEFAULT_PARTICIPANTS.map((p) => ({ ...p, id: generateId('p') })),
     transcript: [],
     questions: [],
+    reviewerInquiries: [],
     summary: {
       executiveSummary: '',
       keyDecisions: [],
@@ -69,6 +75,7 @@ export default function App() {
   const [meetings, setMeetings] = useState<Meeting[]>([])
   const [activeMeetingId, setActiveMeetingId] = useState<string>('')
   const [audioSegments, setAudioSegments] = useState<AudioSegmentRecord[]>([])
+  const [referenceFiles, setReferenceFiles] = useState<ReferenceFileRecord[]>([])
   const [glossary, setGlossary] = useState<GlossaryTerm[]>([])
   const [settings, setSettings] = useState<AISettings>(() => loadAISettings())
   const [activeTab, setActiveTab] = useState<ActiveTab>('live')
@@ -112,10 +119,11 @@ export default function App() {
     }
   }, [])
 
-  // Load audio segments for active meeting
+  // Load audio segments and PDF reference files for active meeting
   useEffect(() => {
     if (!activeMeetingId) {
       setAudioSegments([])
+      setReferenceFiles([])
       return
     }
     let mounted = true
@@ -125,6 +133,13 @@ export default function App() {
       .sortBy('createdAt')
       .then((list) => {
         if (mounted) setAudioSegments(list)
+      })
+    db.referenceFiles
+      .where('meetingId')
+      .equals(activeMeetingId)
+      .sortBy('createdAt')
+      .then((list) => {
+        if (mounted) setReferenceFiles(list)
       })
     return () => {
       mounted = false
@@ -136,10 +151,15 @@ export default function App() {
     [meetings, activeMeetingId]
   )
 
-  const pendingQuestionsCount = useMemo(
-    () => activeMeeting?.questions.filter((q) => q.status !== 'answered').length ?? 0,
-    [activeMeeting]
-  )
+  const isReviewerMode = activeMeeting?.roleMode === 'reviewer'
+
+  const pendingQuestionsCount = useMemo(() => {
+    if (!activeMeeting) return 0
+    if (activeMeeting.roleMode === 'reviewer') {
+      return (activeMeeting.reviewerInquiries || []).filter((i) => i.status === 'to-ask').length
+    }
+    return activeMeeting.questions.filter((q) => q.status !== 'answered').length
+  }, [activeMeeting])
 
   const handleUpdateActiveMeeting = useCallback(
     (updater: (prev: Meeting) => Meeting) => {
@@ -157,18 +177,35 @@ export default function App() {
     [activeMeetingId]
   )
 
+  const handleSwitchRoleMode = (nextMode: AppRoleMode) => {
+    if (!activeMeeting || (activeMeeting.roleMode || 'team') === nextMode) return
+    handleUpdateActiveMeeting((prev) => ({
+      ...prev,
+      roleMode: nextMode,
+      updatedAt: Date.now(),
+    }))
+    showToast(
+      nextMode === 'reviewer'
+        ? '已切換為「審查委員模式」：可上傳 PDF 預審、比對現場簡報提問並匯出委員審查意見單'
+        : '已切換為「專案團隊模式」：追蹤委員意見、生成口頭回覆小抄並匯出辦理情形對照表'
+    )
+  }
+
   const handleCreateMeeting = async () => {
-    const fresh = createBlankMeeting(`會議紀錄 ${new Date().toLocaleDateString('zh-TW')}`)
+    const fresh = createBlankMeeting(
+      `會議紀錄 ${new Date().toLocaleDateString('zh-TW')}`,
+      activeMeeting?.roleMode || 'team'
+    )
     await db.meetings.put(fresh)
     setMeetings((prev) => [fresh, ...prev])
     setActiveMeetingId(fresh.id)
     setActiveTab('live')
     setSidebarOpen(false)
-    showToast('已建立新會議，可立即錄音或匯入音檔！')
+    showToast('已建立新會議，可立即錄音、上傳 PDF 或匯入音檔！')
   }
 
   const handleCreateMeetingWithAudio = async (title: string, segment: AudioSegmentRecord) => {
-    const fresh = createBlankMeeting(title)
+    const fresh = createBlankMeeting(title, activeMeeting?.roleMode || 'team')
     fresh.durationSec = segment.durationSec
     const boundSeg: AudioSegmentRecord = { ...segment, meetingId: fresh.id }
     await db.meetings.put(fresh)
@@ -182,6 +219,7 @@ export default function App() {
     setPendingDeleteId(null)
     await db.meetings.delete(id)
     await db.audioSegments.where('meetingId').equals(id).delete()
+    await db.referenceFiles.where('meetingId').equals(id).delete()
     setMeetings((prev) => {
       const remaining = prev.filter((m) => m.id !== id)
       if (remaining.length === 0) {
@@ -195,7 +233,7 @@ export default function App() {
       }
       return remaining
     })
-    showToast('已移除該會議與對應音檔')
+    showToast('已移除該會議與對應音檔、書面附件')
   }
 
   const handleClearDemos = async () => {
@@ -204,6 +242,7 @@ export default function App() {
     for (const id of demoIds) {
       await db.meetings.delete(id)
       await db.audioSegments.where('meetingId').equals(id).delete()
+      await db.referenceFiles.where('meetingId').equals(id).delete()
     }
     setPendingDeleteId(null)
     setMeetings((prev) => {
@@ -312,7 +351,11 @@ export default function App() {
 
         <div className="meeting-list">
           {meetings.map((m) => {
-            const pending = m.questions.filter((q) => q.status !== 'answered').length
+            const isRev = m.roleMode === 'reviewer'
+            const totalItems = isRev ? (m.reviewerInquiries || []).length : m.questions.length
+            const pending = isRev
+              ? (m.reviewerInquiries || []).filter((i) => i.status === 'to-ask').length
+              : m.questions.filter((q) => q.status !== 'answered').length
             const isActive = m.id === activeMeeting.id
             const isConfirming = pendingDeleteId === m.id
             return (
@@ -330,9 +373,11 @@ export default function App() {
                   <div className="meeting-item-meta">
                     <span>{m.dateStr}</span>
                     <span>·</span>
-                    <span>{m.questions.length} 條意見</span>
+                    <span>{isRev ? `委員 · ${totalItems} 提問` : `${totalItems} 條意見`}</span>
                     {pending > 0 && (
-                      <span style={{ color: 'var(--danger)', fontWeight: 600 }}>待回 {pending}</span>
+                      <span style={{ color: 'var(--danger)', fontWeight: 600 }}>
+                        {isRev ? `待提 ${pending}` : `待回 ${pending}`}
+                      </span>
                     )}
                   </div>
                 </button>
@@ -449,6 +494,28 @@ export default function App() {
               }
               placeholder="輸入會議名稱..."
             />
+            <div className="role-switcher" role="group" aria-label="會議角色切換">
+              <button
+                id="btn-role-team"
+                type="button"
+                className={`role-switch-btn ${!isReviewerMode ? 'active-team' : ''}`}
+                onClick={() => handleSwitchRoleMode('team')}
+                title="專案團隊／簡報方模式：記錄委員意見並快速生成回覆小抄"
+              >
+                <Briefcase size={13} />
+                專案團隊
+              </button>
+              <button
+                id="btn-role-reviewer"
+                type="button"
+                className={`role-switch-btn ${isReviewerMode ? 'active-reviewer' : ''}`}
+                onClick={() => handleSwitchRoleMode('reviewer')}
+                title="審查委員模式：上傳 PDF 報告書預審、比對現場簡報提問並匯出委員意見單"
+              >
+                <ClipboardCheck size={13} />
+                審查委員
+              </button>
+            </div>
           </div>
 
           <nav className="nav-tabs" aria-label="主要功能切換">
@@ -480,7 +547,12 @@ export default function App() {
               onClick={() => setActiveTab('minutes')}
             >
               <FileText size={15} />
-              紀錄與匯出
+              {isReviewerMode ? '書面與意見單' : '紀錄與匯出'}
+              {referenceFiles.length > 0 && (
+                <span className="tab-badge" style={{ background: 'var(--accent)' }}>
+                  {referenceFiles.length}
+                </span>
+              )}
             </button>
             <button
               id="tab-settings"
@@ -519,12 +591,14 @@ export default function App() {
             <LiveStudioView
               meeting={activeMeeting}
               audioSegments={audioSegments}
+              referenceFiles={referenceFiles}
               settings={settings}
               glossary={glossary}
               onUpdateMeeting={handleUpdateActiveMeeting}
               onSegmentAdded={(seg) => setAudioSegments((prev) => [...prev, seg])}
               onNotify={showToast}
               onGoToImport={() => setActiveTab('import')}
+              onGoToDocs={() => setActiveTab('minutes')}
               onOpenParticipants={(tab = 'roster') => setParticipantsModalTab(tab)}
             />
           )}
@@ -550,9 +624,15 @@ export default function App() {
           {activeTab === 'minutes' && (
             <MinutesExportView
               meeting={activeMeeting}
+              referenceFiles={referenceFiles}
               settings={settings}
               glossary={glossary}
               onUpdateMeeting={handleUpdateActiveMeeting}
+              onReferenceFileAdded={(file) => setReferenceFiles((prev) => [...prev, file])}
+              onReferenceFileDeleted={(id) =>
+                setReferenceFiles((prev) => prev.filter((item) => item.id !== id))
+              }
+              onGoToLive={() => setActiveTab('live')}
               onNotify={showToast}
             />
           )}
@@ -595,7 +675,7 @@ export default function App() {
             onClick={() => setActiveTab('minutes')}
           >
             <FileText size={19} />
-            <span>紀錄匯出</span>
+            <span>{isReviewerMode ? '書面意見' : '紀錄匯出'}</span>
           </button>
           <button
             type="button"

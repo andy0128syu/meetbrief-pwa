@@ -66,6 +66,50 @@ export interface MeetingSummary {
   updatedAt: number
 }
 
+export type AppRoleMode = 'team' | 'reviewer'
+
+export type ReviewerCategory =
+  | '數據矛盾'
+  | '法規過舊'
+  | '架構缺漏'
+  | '執行風險'
+  | '經費效益'
+  | '設計合理性'
+  | '一般疑問'
+
+export type ReviewSeverity = '高' | '中' | '低'
+
+export type ReviewerInquiryStatus = 'to-ask' | 'asked' | 'resolved'
+
+export interface ReviewerInquiry {
+  id: string
+  orderNo: number
+  timestampSec: number
+  source: 'pre-review' | 'live-cross-check' | 'manual'
+  category: ReviewerCategory
+  severity: ReviewSeverity
+  pageRef: string
+  evidenceGap: string
+  questionDraft: string
+  formalComment: string
+  presenterReply: string
+  status: ReviewerInquiryStatus
+  createdAt: number
+}
+
+export type ReferenceDocKind = '報告書' | '簡報' | '法規／附錄' | '其他資料'
+
+export interface ReferenceFileRecord {
+  id: string
+  meetingId: string
+  fileName: string
+  mimeType: string
+  docKind: ReferenceDocKind
+  sizeBytes: number
+  createdAt: number
+  blob: Blob
+}
+
 export interface ReferenceDoc {
   id: string
   title: string
@@ -98,10 +142,12 @@ export interface Meeting {
   updatedAt: number
   durationSec: number
   isDemo?: boolean
+  roleMode?: AppRoleMode
   expectedParticipantCount?: number
   participants?: Participant[]
   transcript: TranscriptEntry[]
   questions: CommitteeQuestion[]
+  reviewerInquiries?: ReviewerInquiry[]
   summary: MeetingSummary
   referenceDocs: ReferenceDoc[]
 }

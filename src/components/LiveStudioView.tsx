@@ -3,6 +3,7 @@ import {
   Circle,
   Copy,
   FileAudio,
+  FileSearch,
   Lightbulb,
   Loader2,
   MessageSquarePlus,
@@ -25,26 +26,33 @@ import type {
   CommitteeQuestion,
   GlossaryTerm,
   Meeting,
+  ReferenceFileRecord,
+  ReviewerInquiry,
   SpeakerRole,
   TranscriptEntry,
 } from '../types/meeting'
 import { useLiveRecorder } from '../hooks/useLiveRecorder'
 import {
+  crossCheckLivePresentationForReviewer,
   extractQuestionsFromLiveTranscript,
   generateSpokenReplyForQuestion,
   hasConfiguredAIKey,
+  runPreMeetingPDFReview,
 } from '../services/aiService'
 import { applyGlossaryCorrections, formatTimecode, generateId } from '../utils/format'
+import { ReviewerInquiryBoard } from './ReviewerInquiryBoard'
 
 interface LiveStudioViewProps {
   meeting: Meeting
   audioSegments: AudioSegmentRecord[]
+  referenceFiles: ReferenceFileRecord[]
   settings: AISettings
   glossary: GlossaryTerm[]
   onUpdateMeeting: (updater: (prev: Meeting) => Meeting) => void
   onSegmentAdded: (segment: AudioSegmentRecord) => void
   onNotify: (msg: string) => void
   onGoToImport: () => void
+  onGoToDocs: () => void
   onOpenParticipants: (tab?: 'roster' | 'rename') => void
 }
 
@@ -59,14 +67,17 @@ const SPEAKER_ROLES: SpeakerRole[] = [
 export function LiveStudioView({
   meeting,
   audioSegments,
+  referenceFiles,
   settings,
   glossary,
   onUpdateMeeting,
   onSegmentAdded,
   onNotify,
   onGoToImport,
+  onGoToDocs,
   onOpenParticipants,
 }: LiveStudioViewProps) {
+  const isReviewerMode = meeting.roleMode === 'reviewer'
   const participants = useMemo(
     () =>
       meeting.participants && meeting.participants.length > 0
@@ -76,16 +87,29 @@ export function LiveStudioView({
   )
   const expectedCount = meeting.expectedParticipantCount ?? participants.length
 
-  const [speakerName, setSpeakerName] = useState('審查委員 A')
-  const [speakerRole, setSpeakerRole] = useState<SpeakerRole>(settings.speakerDefaultRole || '審查委員')
+  const [speakerName, setSpeakerName] = useState(isReviewerMode ? '簡報單位' : '審查委員 A')
+  const [speakerRole, setSpeakerRole] = useState<SpeakerRole>(
+    isReviewerMode ? '業務單位' : settings.speakerDefaultRole || '審查委員'
+  )
   const [quickInput, setQuickInput] = useState('')
   const [questionFilter, setQuestionFilter] = useState<'all' | 'pending' | 'answered'>('all')
   const [mobilePane, setMobilePane] = useState<'transcript' | 'questions'>('questions')
   const [isExtracting, setIsExtracting] = useState(false)
+  const [isPreReviewing, setIsPreReviewing] = useState(false)
   const [generatingReplyId, setGeneratingReplyId] = useState<string | null>(null)
   const [activeAudioUrl, setActiveAudioUrl] = useState<string | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const transcriptEndRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (isReviewerMode) {
+      setSpeakerName('簡報單位')
+      setSpeakerRole('業務單位')
+    } else {
+      setSpeakerName('審查委員 A')
+      setSpeakerRole(settings.speakerDefaultRole || '審查委員')
+    }
+  }, [isReviewerMode, settings.speakerDefaultRole])
 
   // Keyboard shortcuts 1-9 (when not focused inside an input/textarea/select) to switch speaker instantly
   useEffect(() => {
@@ -152,6 +176,11 @@ export function LiveStudioView({
   )
   const answeredCount = meeting.questions.length - pendingCount
 
+  const toAskCount = useMemo(
+    () => (meeting.reviewerInquiries || []).filter((i) => i.status === 'to-ask').length,
+    [meeting.reviewerInquiries]
+  )
+
   const visibleQuestions = useMemo(() => {
     if (questionFilter === 'pending') return meeting.questions.filter((q) => q.status !== 'answered')
     if (questionFilter === 'answered') return meeting.questions.filter((q) => q.status === 'answered')
@@ -185,7 +214,66 @@ export function LiveStudioView({
     setQuickInput('')
   }
 
+  const handleAddQuickInquiry = () => {
+    const text = quickInput.trim()
+    if (!text) return
+    const corrected = applyGlossaryCorrections(text, glossary)
+    const timestampSec = recorder.isRecording ? meeting.durationSec || 0 : 0
+    const nextOrder = (meeting.reviewerInquiries || []).length + 1
+    const newInquiry: ReviewerInquiry = {
+      id: generateId('ri'),
+      orderNo: nextOrder,
+      timestampSec,
+      source: 'manual',
+      category: '一般疑問',
+      severity: '中',
+      pageRef: timestampSec > 0 ? `現場時間 ${formatTimecode(timestampSec)}` : '',
+      evidenceGap: `現場速記疑點：${corrected}`,
+      questionDraft: corrected,
+      formalComment: corrected,
+      presenterReply: '',
+      status: 'to-ask',
+      createdAt: Date.now(),
+    }
+    onUpdateMeeting((prev) => ({
+      ...prev,
+      reviewerInquiries: [...(prev.reviewerInquiries || []), newInquiry],
+      updatedAt: Date.now(),
+    }))
+    setQuickInput('')
+    setMobilePane('questions')
+    onNotify(`已加入委員審查提問清單 #${nextOrder}`)
+  }
+
   const handlePromoteToQuestion = (entry: TranscriptEntry) => {
+    if (isReviewerMode) {
+      const nextOrder = (meeting.reviewerInquiries || []).length + 1
+      const snippet = entry.text.slice(0, 48) + (entry.text.length > 48 ? '…' : '')
+      const newInquiry: ReviewerInquiry = {
+        id: generateId('ri'),
+        orderNo: nextOrder,
+        timestampSec: entry.timestampSec,
+        source: 'manual',
+        category: '一般疑問',
+        severity: '中',
+        pageRef: `簡報時間 ${formatTimecode(entry.timestampSec)}`,
+        evidenceGap: `簡報／發言提及：「${entry.text}」`,
+        questionDraft: `針對剛才簡報提到「${snippet}」部分，請簡報單位補充具體佐證數據與書面依據。`,
+        formalComment: `請就簡報說明之「${snippet}」補充具體量化佐證資料，並確認與報告書內容一致。`,
+        presenterReply: '',
+        status: 'to-ask',
+        createdAt: Date.now(),
+      }
+      onUpdateMeeting((prev) => ({
+        ...prev,
+        reviewerInquiries: [...(prev.reviewerInquiries || []), newInquiry],
+        updatedAt: Date.now(),
+      }))
+      setMobilePane('questions')
+      onNotify(`已加入委員審查提問清單 #${nextOrder}`)
+      return
+    }
+
     const newQ: CommitteeQuestion = {
       id: generateId('q'),
       orderNo: meeting.questions.length + 1,
@@ -210,6 +298,73 @@ export function LiveStudioView({
     }))
     setMobilePane('questions')
     onNotify(`已加入提問追蹤板 #${newQ.orderNo}`)
+  }
+
+  const handleRunPreReview = async () => {
+    if (!referenceFiles.length && !meeting.referenceDocs.length) {
+      onNotify('請先至「紀錄與匯出」上傳 PDF 報告書／簡報，或貼上書面重點後再執行書面預審。')
+      onGoToDocs()
+      return
+    }
+    setIsPreReviewing(true)
+    try {
+      const { inquiries, usedLocalFallback } = await runPreMeetingPDFReview({
+        meeting,
+        referenceFiles,
+        settings,
+        glossary,
+      })
+      onUpdateMeeting((prev) => ({
+        ...prev,
+        reviewerInquiries: [...(prev.reviewerInquiries || []), ...inquiries],
+        updatedAt: Date.now(),
+      }))
+      setMobilePane('questions')
+      onNotify(
+        usedLocalFallback
+          ? `已依本地檢核範本新增 ${inquiries.length} 條預審提問（填入 Gemini API Key 可精讀 PDF 頁碼抓漏）`
+          : `AI 書面預審完成！已從書面資料自動產出 ${inquiries.length} 條審查提問。`
+      )
+    } catch (err) {
+      onNotify(`書面預審失敗：${err instanceof Error ? err.message : '請檢查 API 設定'}`)
+    } finally {
+      setIsPreReviewing(false)
+    }
+  }
+
+  const handleCrossCheckLive = async () => {
+    if (!meeting.transcript.length) {
+      onNotify('目前尚未有現場簡報逐字稿，請先開始錄音、輸入重點或匯入音檔。')
+      return
+    }
+    setIsExtracting(true)
+    try {
+      const { inquiries, usedLocalFallback } = await crossCheckLivePresentationForReviewer({
+        meeting,
+        referenceFiles,
+        settings,
+        glossary,
+      })
+      if (inquiries.length > 0) {
+        onUpdateMeeting((prev) => ({
+          ...prev,
+          reviewerInquiries: [...(prev.reviewerInquiries || []), ...inquiries],
+          updatedAt: Date.now(),
+        }))
+        setMobilePane('questions')
+        onNotify(
+          usedLocalFallback
+            ? `已用本地規則標記 ${inquiries.length} 條簡報疑點（設定 Gemini API Key 可自動比對 PDF 報告書抓矛盾）`
+            : `AI 已交叉比對現場簡報與書面資料，產出 ${inquiries.length} 條精準提問！`
+        )
+      } else {
+        onNotify('比對完成，目前未偵測到新的未追蹤疑點，也可點逐字稿旁的「標記疑點提問」手動加入。')
+      }
+    } catch (err) {
+      onNotify(`交叉比對失敗：${err instanceof Error ? err.message : '請檢查 API 設定'}`)
+    } finally {
+      setIsExtracting(false)
+    }
   }
 
   const handleExtractQuestions = async () => {
@@ -439,15 +594,38 @@ export function LiveStudioView({
         </div>
 
         <div className="recorder-controls">
-          <button
-            id="btn-extract-questions"
-            className="btn btn-primary"
-            onClick={handleExtractQuestions}
-            disabled={isExtracting}
-          >
-            {isExtracting ? <Loader2 size={15} className="spin" /> : <Sparkles size={15} />}
-            {hasConfiguredAIKey(settings) ? 'AI 精修＆抓取提問' : '智慧抓取提問'}
-          </button>
+          {isReviewerMode ? (
+            <>
+              <button
+                id="btn-reviewer-crosscheck"
+                className="btn btn-primary"
+                onClick={handleCrossCheckLive}
+                disabled={isExtracting}
+              >
+                {isExtracting ? <Loader2 size={15} className="spin" /> : <Sparkles size={15} />}
+                {hasConfiguredAIKey(settings) ? 'AI 比對報告＆產出提問' : '本地標記簡報疑點'}
+              </button>
+              <button
+                id="btn-goto-docs"
+                className="btn btn-secondary btn-sm"
+                onClick={onGoToDocs}
+                title="前往上傳 PDF 報告書／簡報並執行會前書面預審"
+              >
+                <FileSearch size={15} />
+                書面 PDF ({referenceFiles.length})
+              </button>
+            </>
+          ) : (
+            <button
+              id="btn-extract-questions"
+              className="btn btn-primary"
+              onClick={handleExtractQuestions}
+              disabled={isExtracting}
+            >
+              {isExtracting ? <Loader2 size={15} className="spin" /> : <Sparkles size={15} />}
+              {hasConfiguredAIKey(settings) ? 'AI 精修＆抓取提問' : '智慧抓取提問'}
+            </button>
+          )}
           <button className="btn btn-secondary btn-sm" onClick={onGoToImport}>
             <FileAudio size={15} />
             音檔 ({audioSegments.length})
@@ -546,14 +724,18 @@ export function LiveStudioView({
           style={{ flex: 1 }}
           onClick={() => setMobilePane('questions')}
         >
-          提問回覆板（待回 {pendingCount}）
+          {isReviewerMode
+            ? `審查提問清單（待提 ${toAskCount}）`
+            : `提問回覆板（待回 ${pendingCount}）`}
         </button>
         <button
           className={`btn btn-sm ${mobilePane === 'transcript' ? 'btn-primary' : 'btn-secondary'}`}
           style={{ flex: 1 }}
           onClick={() => setMobilePane('transcript')}
         >
-          即時逐字稿（{meeting.transcript.length}）
+          {isReviewerMode
+            ? `簡報逐字稿（${meeting.transcript.length}）`
+            : `即時逐字稿（${meeting.transcript.length}）`}
         </button>
       </div>
 
@@ -563,7 +745,7 @@ export function LiveStudioView({
         <section className={`studio-pane left-pane ${mobilePane !== 'transcript' ? 'hidden-mobile' : ''}`}>
           <div className="pane-header">
             <div className="pane-title">
-              即時逐字稿
+              {isReviewerMode ? '現場簡報逐字稿' : '即時逐字稿'}
               <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-muted)' }}>
                 （共 {meeting.transcript.length} 段）
               </span>
@@ -589,7 +771,9 @@ export function LiveStudioView({
                 <Mic size={28} />
                 <h3>尚未開始記錄逐字稿</h3>
                 <p>
-                  點擊上方「開始即時錄音」即可同步開啟免費即時字幕與每分鐘自動分段存檔，或直接在下方輸入現場重點／前往「匯入音檔」整理既有錄音。
+                  {isReviewerMode
+                    ? '點擊上方「開始即時錄音」即時聆聽廠商簡報，結束或中途點擊「AI 比對報告＆產出提問」即可自動交叉核對書面 PDF 抓疑點。'
+                    : '點擊上方「開始即時錄音」即可同步開啟免費即時字幕與每分鐘自動分段存檔，或直接在下方輸入現場重點／前往「匯入音檔」整理既有錄音。'}
                 </p>
               </div>
             ) : (
@@ -627,10 +811,14 @@ export function LiveStudioView({
                         type="button"
                         className="btn btn-ghost btn-xs"
                         onClick={() => handlePromoteToQuestion(entry)}
-                        title="將此段發言直接加入右側委員提問追蹤板"
+                        title={
+                          isReviewerMode
+                            ? '將此段簡報內容標記為疑點並加入右側委員審查提問清單'
+                            : '將此段發言直接加入右側委員提問追蹤板'
+                        }
                       >
                         <MessageSquarePlus size={13} />
-                        轉為提問
+                        {isReviewerMode ? '標記疑點提問' : '轉為提問'}
                       </button>
                       <button
                         type="button"
@@ -668,16 +856,32 @@ export function LiveStudioView({
                   handleAddQuickEntry()
                 }
               }}
-              placeholder="現場速記委員意見或同事旁白（按 Enter 送出）..."
+              placeholder={
+                isReviewerMode
+                  ? '速記簡報內容或疑點（按 Enter 記為逐字稿，或點「記疑點」直入提問清單）...'
+                  : '現場速記委員意見或同事旁白（按 Enter 送出）...'
+              }
             />
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => handleAddQuickEntry('團隊旁白')}
-              title="記錄團隊內部旁白線索（會自動納入回覆參考）"
-            >
-              旁白
-            </button>
+            {isReviewerMode ? (
+              <button
+                id="btn-quick-inquiry"
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleAddQuickInquiry}
+                title="直接將輸入文字建立為右側「委員審查提問」卡片"
+              >
+                記疑點
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => handleAddQuickEntry('團隊旁白')}
+                title="記錄團隊內部旁白線索（會自動納入回覆參考）"
+              >
+                旁白
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-primary btn-sm"
@@ -688,162 +892,180 @@ export function LiveStudioView({
           </div>
         </section>
 
-        {/* RIGHT PANE: Committee Question Tracker & Rapid Spoken Reply Copilot */}
+        {/* RIGHT PANE: Reviewer Inquiry Board (Reviewer Mode) OR Committee Question Tracker (Team Mode) */}
         <section className={`studio-pane right-pane ${mobilePane !== 'questions' ? 'hidden-mobile' : ''}`}>
-          <div className="pane-header">
-            <div className="pane-title">
-              委員／長官提問追蹤板
-              <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-muted)' }}>
-                待回覆 {pendingCount} / 已回覆 {answeredCount}
-              </span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <div className="filter-pills">
-                <button
-                  className={`filter-pill ${questionFilter === 'all' ? 'active' : ''}`}
-                  onClick={() => setQuestionFilter('all')}
-                >
-                  全部 ({meeting.questions.length})
-                </button>
-                <button
-                  className={`filter-pill ${questionFilter === 'pending' ? 'active' : ''}`}
-                  onClick={() => setQuestionFilter('pending')}
-                >
-                  待回覆 ({pendingCount})
-                </button>
-                <button
-                  className={`filter-pill ${questionFilter === 'answered' ? 'active' : ''}`}
-                  onClick={() => setQuestionFilter('answered')}
-                >
-                  已回覆 ({answeredCount})
-                </button>
-              </div>
-              <button
-                id="btn-add-question"
-                className="btn btn-secondary btn-xs"
-                onClick={handleAddBlankQuestion}
-              >
-                <Plus size={13} />
-                新增條目
-              </button>
-            </div>
-          </div>
-
-          <div className="pane-scroll">
-            {visibleQuestions.length === 0 ? (
-              <div className="empty-state">
-                <CheckCircle2 size={28} />
-                <h3>{questionFilter === 'pending' ? '所有提問皆已回覆！' : '尚無委員提問項目'}</h3>
-                <p>
-                  點擊上方「AI 精修＆抓取提問」，系統會自動把逐字稿中的第 1、2、3... 點審查意見拆解成可追蹤卡片並生成口頭回覆要點。
-                </p>
-              </div>
-            ) : (
-              visibleQuestions.map((q) => {
-                const isAnswered = q.status === 'answered'
-                return (
-                  <article
-                    key={q.id}
-                    className={`question-card ${isAnswered ? 'answered' : ''}`}
+          {isReviewerMode ? (
+            <ReviewerInquiryBoard
+              meeting={meeting}
+              referenceFiles={referenceFiles}
+              settings={settings}
+              glossary={glossary}
+              activeAudioUrl={activeAudioUrl}
+              onJumpAudio={jumpAudioTo}
+              onUpdateMeeting={onUpdateMeeting}
+              onRunPreReview={handleRunPreReview}
+              isRunningPreReview={isPreReviewing}
+              onGoToDocs={onGoToDocs}
+              onNotify={onNotify}
+            />
+          ) : (
+            <>
+              <div className="pane-header">
+                <div className="pane-title">
+                  委員／長官提問追蹤板
+                  <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-muted)' }}>
+                    待回覆 {pendingCount} / 已回覆 {answeredCount}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="filter-pills">
+                    <button
+                      className={`filter-pill ${questionFilter === 'all' ? 'active' : ''}`}
+                      onClick={() => setQuestionFilter('all')}
+                    >
+                      全部 ({meeting.questions.length})
+                    </button>
+                    <button
+                      className={`filter-pill ${questionFilter === 'pending' ? 'active' : ''}`}
+                      onClick={() => setQuestionFilter('pending')}
+                    >
+                      待回覆 ({pendingCount})
+                    </button>
+                    <button
+                      className={`filter-pill ${questionFilter === 'answered' ? 'active' : ''}`}
+                      onClick={() => setQuestionFilter('answered')}
+                    >
+                      已回覆 ({answeredCount})
+                    </button>
+                  </div>
+                  <button
+                    id="btn-add-question"
+                    className="btn btn-secondary btn-xs"
+                    onClick={handleAddBlankQuestion}
                   >
-                    <div className="question-top">
-                      <div className="question-badges">
-                        <span className="order-num">#{q.orderNo}</span>
-                        <span className="cat-badge">{q.category}</span>
-                        <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                          {q.speaker}
-                        </span>
-                        <button
-                          type="button"
-                          className={`time-chip ${activeAudioUrl ? 'clickable' : ''}`}
-                          onClick={() => jumpAudioTo(q.timestampSec)}
-                        >
-                          {formatTimecode(q.timestampSec)}
-                        </button>
-                        {q.pageRef && <span className="ref-badge">{q.pageRef}</span>}
-                        {q.regulationRef && <span className="ref-badge">{q.regulationRef}</span>}
-                      </div>
+                    <Plus size={13} />
+                    新增條目
+                  </button>
+                </div>
+              </div>
 
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <button
-                          type="button"
-                          className={`status-toggle ${isAnswered ? 'answered' : 'pending'}`}
-                          onClick={() =>
-                            updateQuestion(q.id, { status: isAnswered ? 'pending' : 'answered' })
-                          }
-                        >
-                          {isAnswered ? <CheckCircle2 size={13} /> : <Circle size={13} />}
-                          {isAnswered ? '已回覆' : '待回覆'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-xs"
-                          onClick={() => deleteQuestion(q.id)}
-                          aria-label="刪除此提問"
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    </div>
+              <div className="pane-scroll">
+                {visibleQuestions.length === 0 ? (
+                  <div className="empty-state">
+                    <CheckCircle2 size={28} />
+                    <h3>{questionFilter === 'pending' ? '所有提問皆已回覆！' : '尚無委員提問項目'}</h3>
+                    <p>
+                      點擊上方「AI 精修＆抓取提問」，系統會自動把逐字稿中的第 1、2、3... 點審查意見拆解成可追蹤卡片並生成口頭回覆要點。
+                    </p>
+                  </div>
+                ) : (
+                  visibleQuestions.map((q) => {
+                    const isAnswered = q.status === 'answered'
+                    return (
+                      <article
+                        key={q.id}
+                        className={`question-card ${isAnswered ? 'answered' : ''}`}
+                      >
+                        <div className="question-top">
+                          <div className="question-badges">
+                            <span className="order-num">#{q.orderNo}</span>
+                            <span className="cat-badge">{q.category}</span>
+                            <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
+                              {q.speaker}
+                            </span>
+                            <button
+                              type="button"
+                              className={`time-chip ${activeAudioUrl ? 'clickable' : ''}`}
+                              onClick={() => jumpAudioTo(q.timestampSec)}
+                            >
+                              {formatTimecode(q.timestampSec)}
+                            </button>
+                            {q.pageRef && <span className="ref-badge">{q.pageRef}</span>}
+                            {q.regulationRef && <span className="ref-badge">{q.regulationRef}</span>}
+                          </div>
 
-                    <textarea
-                      className="table-textarea"
-                      style={{ fontWeight: 500, fontSize: 14.5, padding: '2px 4px', minHeight: 46 }}
-                      value={q.questionText}
-                      placeholder="輸入委員或長官的提問／審查意見..."
-                      onChange={(e) => updateQuestion(q.id, { questionText: e.target.value })}
-                    />
-
-                    {q.teamHint && (
-                      <div className="team-hint-box">
-                        <Lightbulb size={15} style={{ flexShrink: 0, marginTop: 2 }} />
-                        <div>
-                          <strong>團隊旁白線索：</strong>
-                          {q.teamHint}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <button
+                              type="button"
+                              className={`status-toggle ${isAnswered ? 'answered' : 'pending'}`}
+                              onClick={() =>
+                                updateQuestion(q.id, { status: isAnswered ? 'pending' : 'answered' })
+                              }
+                            >
+                              {isAnswered ? <CheckCircle2 size={13} /> : <Circle size={13} />}
+                              {isAnswered ? '已回覆' : '待回覆'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              onClick={() => deleteQuestion(q.id)}
+                              aria-label="刪除此提問"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    )}
 
-                    <div className="reply-draft-box">
-                      <div className="reply-draft-label">
-                        <span>現場口頭回覆小抄（可直接起立朗讀）</span>
-                        <div style={{ display: 'flex', gap: 6 }}>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-xs"
-                            onClick={() => copyText(q.spokenReplyDraft)}
-                            disabled={!q.spokenReplyDraft}
-                          >
-                            <Copy size={12} />
-                            複製
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-xs"
-                            onClick={() => handleGenerateReply(q)}
-                            disabled={generatingReplyId === q.id}
-                          >
-                            {generatingReplyId === q.id ? (
-                              <Loader2 size={12} className="spin" />
-                            ) : (
-                              <Wand2 size={12} />
-                            )}
-                            {q.spokenReplyDraft ? '重新生成' : '生成回覆要點'}
-                          </button>
+                        <textarea
+                          className="table-textarea"
+                          style={{ fontWeight: 500, fontSize: 14.5, padding: '2px 4px', minHeight: 46 }}
+                          value={q.questionText}
+                          placeholder="輸入委員或長官的提問／審查意見..."
+                          onChange={(e) => updateQuestion(q.id, { questionText: e.target.value })}
+                        />
+
+                        {q.teamHint && (
+                          <div className="team-hint-box">
+                            <Lightbulb size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                            <div>
+                              <strong>團隊旁白線索：</strong>
+                              {q.teamHint}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="reply-draft-box">
+                          <div className="reply-draft-label">
+                            <span>現場口頭回覆小抄（可直接起立朗讀）</span>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs"
+                                onClick={() => copyText(q.spokenReplyDraft)}
+                                disabled={!q.spokenReplyDraft}
+                              >
+                                <Copy size={12} />
+                                複製
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-xs"
+                                onClick={() => handleGenerateReply(q)}
+                                disabled={generatingReplyId === q.id}
+                              >
+                                {generatingReplyId === q.id ? (
+                                  <Loader2 size={12} className="spin" />
+                                ) : (
+                                  <Wand2 size={12} />
+                                )}
+                                {q.spokenReplyDraft ? '重新生成' : '生成回覆要點'}
+                              </button>
+                            </div>
+                          </div>
+                          <textarea
+                            className="reply-draft-textarea"
+                            value={q.spokenReplyDraft}
+                            placeholder="點擊右上角「生成回覆要點」，系統將依據簡報參考資料與團隊旁白線索產生得體的口頭回應..."
+                            onChange={(e) => updateQuestion(q.id, { spokenReplyDraft: e.target.value })}
+                          />
                         </div>
-                      </div>
-                      <textarea
-                        className="reply-draft-textarea"
-                        value={q.spokenReplyDraft}
-                        placeholder="點擊右上角「生成回覆要點」，系統將依據簡報參考資料與團隊旁白線索產生得體的口頭回應..."
-                        onChange={(e) => updateQuestion(q.id, { spokenReplyDraft: e.target.value })}
-                      />
-                    </div>
-                  </article>
-                )
-              })
-            )}
-          </div>
+                      </article>
+                    )
+                  })
+                )}
+              </div>
+            </>
+          )}
         </section>
       </div>
     </div>

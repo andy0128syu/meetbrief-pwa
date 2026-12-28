@@ -6,12 +6,14 @@ import type {
   Meeting,
   Participant,
   ParticipantPreset,
+  ReferenceFileRecord,
 } from '../types/meeting'
 
 class MeetBriefDB extends Dexie {
   meetings!: Table<Meeting, string>
   audioSegments!: Table<AudioSegmentRecord, string>
   glossary!: Table<GlossaryTerm, string>
+  referenceFiles!: Table<ReferenceFileRecord, string>
 
   constructor() {
     super('MeetBriefLocalDB')
@@ -19,6 +21,12 @@ class MeetBriefDB extends Dexie {
       meetings: 'id, updatedAt, dateStr, meetingType',
       audioSegments: 'id, meetingId, createdAt, source',
       glossary: 'id, term, category',
+    })
+    this.version(2).stores({
+      meetings: 'id, updatedAt, dateStr, meetingType',
+      audioSegments: 'id, meetingId, createdAt, source',
+      glossary: 'id, term, category',
+      referenceFiles: 'id, meetingId, createdAt, docKind',
     })
   }
 }
@@ -361,6 +369,59 @@ export function createDemoMeetings(): Meeting[] {
         owner: '法規品管組',
         status: 'pending',
         createdAt: now - 2600 * 1000,
+      },
+    ],
+    reviewerInquiries: [
+      {
+        id: 'ri-101',
+        orderNo: 1,
+        timestampSec: 0,
+        source: 'pre-review',
+        category: '數據矛盾',
+        severity: '高',
+        pageRef: '計畫書 P.9、生活圈評估表',
+        evidenceGap: '評估表自評「現況交通量」為 D 級（得 3 分），但計畫書第 9 頁表格全部列為 A 級，兩處數據直接衝突。',
+        questionDraft:
+          '第一點，請簡報單位說明：生活圈評估表裡「現況交通量」填寫為 D 級，但計畫書第 9 頁所列現況服務水準全部都是 A 級；若實測為 A 級，該項 3 分將歸零且總分會進一步下降，請問哪一份才是最新調查數據？',
+        formalComment:
+          '生活圈評估表之「現況交通量」評等與計畫書第 9 頁所列數據（A 級）不一致，請重新查核原始交通量調查資料並修正前後表格使其相符。',
+        presenterReply: '簡報單位現場說明：P.9 誤植舊版表格，三天前已重抓最新尖峰數據確為 D 級，定稿版將同步更正。',
+        status: 'to-ask',
+        createdAt: now - 5000 * 1000,
+      },
+      {
+        id: 'ri-102',
+        orderNo: 2,
+        timestampSec: 0,
+        source: 'pre-review',
+        category: '法規過舊',
+        severity: '中',
+        pageRef: '計畫書 P.8、P.18',
+        evidenceGap: '第 8 頁引用舊版「道路交通標誌標線號誌設置規則」，第 18 頁「申請跨河構造物審核要點」亦非 113 年 1 月最新版本。',
+        questionDraft:
+          '第二點，關於法規引用部分：第 8 頁的「道路交通標誌標線號誌設置規則」已經有 114 年最新版本，另外第 18 頁「申請跨河構造物審核要點」也請確認更新為 113 年 1 月版，並檢視相關設計規範是否受新法影響。',
+        formalComment:
+          '請將計畫書第 8 頁更新為 114 年最新修訂之「道路交通標誌標線號誌設置規則」，第 18 頁更新為 113 年 1 月版「申請跨河構造物審核要點」，並全面複檢全書引用法規年份。',
+        presenterReply: '',
+        status: 'to-ask',
+        createdAt: now - 4800 * 1000,
+      },
+      {
+        id: 'ri-103',
+        orderNo: 3,
+        timestampSec: 0,
+        source: 'pre-review',
+        category: '架構缺漏',
+        severity: '中',
+        pageRef: '目錄、計畫緣起、第三／四大項',
+        evidenceGap: '計畫緣起漏列第 9 項「配合國土空間發展策略計畫進行區域協商整合」，且缺第三大項主標題「建設目標與效益說明」。',
+        questionDraft:
+          '第三點，計畫書架構請依審查格式補正：計畫緣起請補列第 9 項區域協商整合說明，並補齊第三大項「建設目標與效益說明」主標題，同時將「初步規劃構想」正名為第四大項「計畫內容」。',
+        formalComment:
+          '請依公部門計畫書標準格式補列計畫緣起第 9 項區域協商整合內容、補齊第三大項主標題「建設目標與效益說明」，並將第四大項名稱修正為「計畫內容」。',
+        presenterReply: '',
+        status: 'to-ask',
+        createdAt: now - 4600 * 1000,
       },
     ],
     summary: {
