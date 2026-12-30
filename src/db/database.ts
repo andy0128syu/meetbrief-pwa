@@ -8,6 +8,7 @@ import type {
   ParticipantPreset,
   ReferenceFileRecord,
 } from '../types/meeting'
+import { formatLocalDate } from '../utils/format'
 
 class MeetBriefDB extends Dexie {
   meetings!: Table<Meeting, string>
@@ -122,63 +123,78 @@ export function saveAISettings(settings: AISettings): void {
 export const DEFAULT_GLOSSARY: GlossaryTerm[] = [
   // 機關單位與專案編制
   { id: 'g-1', term: '國土署', aliases: ['國土數', '國土處'], category: '機關單位', note: '內政部國土管理署' },
-  { id: 'g-2', term: '總顧', aliases: ['總股', '總古', '總故'], category: '角色編制', note: '人行環境或專案總顧問' },
+  { id: 'g-2', term: '總顧', aliases: ['總古'], contextAliases: ['總股', '總故'], category: '角色編制', note: '人行環境或專案總顧問' },
   { id: 'g-3', term: '督工組', aliases: ['讀工組', '都工組'], category: '機關單位', note: '工程督導相關組室' },
   { id: 'g-14', term: '人行總顧問', aliases: ['人行總股'], category: '計畫名稱' },
-  { id: 'g-15', term: '道協', aliases: ['導協', '道斜'], category: '機關單位', note: '中華道路協會' },
-  { id: 'g-16', term: '遠通', aliases: ['遠通電收'], category: '合作單位' },
-  { id: 'g-17', term: '城鄉局', aliases: ['成鄉局', '城香局', '城鄉發展局'], category: '機關單位', note: '新北市政府城鄉發展局' },
-  { id: 'g-18', term: '副局長', aliases: ['付局長', '副局'], category: '角色編制' },
-  { id: 'g-19', term: '嘉義縣人力發展所', aliases: ['嘉縣人發所', '人力發展所'], category: '機關單位' },
+  { id: 'g-15', term: '道協', aliases: [], contextAliases: ['導協', '道斜'], category: '機關單位', note: '中華道路協會' },
+  { id: 'g-16', term: '遠通', aliases: [], contextAliases: ['遠通電收'], category: '合作單位' },
+  { id: 'g-17', term: '城鄉局', aliases: ['成鄉局', '城香局'], contextAliases: ['城鄉發展局'], category: '機關單位', note: '新北市政府城鄉發展局' },
+  { id: 'g-18', term: '副局長', aliases: ['付局長'], contextAliases: ['副局'], category: '角色編制' },
+  { id: 'g-19', term: '嘉義縣人力發展所', aliases: ['嘉縣人發所'], contextAliases: ['人力發展所'], category: '機關單位' },
   { id: 'g-20', term: 'R112', aliases: ['阿112', 'R一一二'], category: '專案案號' },
   { id: 'g-21', term: 'R118', aliases: ['阿118', 'R一一八'], category: '專案案號' },
 
   // 計畫名稱與法規標準
-  { id: 'g-4', term: '生活圈交通系統建設計畫', aliases: ['生活圈交通建設', '生活圈計畫'], category: '計畫名稱' },
-  { id: 'g-5', term: '國土空間發展策略計畫', aliases: ['國土空間發展計畫'], category: '計畫名稱' },
+  { id: 'g-4', term: '生活圈交通系統建設計畫', aliases: ['生活圈交通建設'], contextAliases: ['生活圈計畫'], category: '計畫名稱' },
+  { id: 'g-5', term: '國土空間發展策略計畫', aliases: [], contextAliases: ['國土空間發展計畫'], category: '計畫名稱' },
   { id: 'g-6', term: '道路交通標誌標線號誌設置規則', aliases: ['標誌標線號誌規則', '交通標誌規則'], category: '法規標準', note: '留意 114 年最新版本' },
   { id: 'g-7', term: '申請跨河構造物審核要點', aliases: ['跨河構造物要點', '跨河審核要點'], category: '法規標準', note: '留意 113 年 1 月版本' },
   { id: 'g-12', term: '因地制宜', aliases: ['因地自宜'], category: '政策用語' },
-  { id: 'g-13', term: '短中長期計畫目標', aliases: ['短中長期目標'], category: '審查架構' },
+  { id: 'g-13', term: '短中長期計畫目標', aliases: [], contextAliases: ['短中長期目標'], category: '審查架構' },
 
   // 工程標的與道路編號
   { id: 'g-8', term: '八掌二橋', aliases: ['八長二橋', '巴掌二橋'], category: '工程標的' },
-  { id: 'g-9', term: '嘉68', aliases: ['加68', '家68', '嘉六八'], category: '道路編號' },
-  { id: 'g-10', term: '嘉31', aliases: ['加31', '嘉三一'], category: '道路編號' },
+  { id: 'g-9', term: '嘉68', aliases: ['嘉六八'], contextAliases: ['加68', '家68'], category: '道路編號' },
+  { id: 'g-10', term: '嘉31', aliases: ['嘉三一'], contextAliases: ['加31'], category: '道路編號' },
   { id: 'g-22', term: '中和交流道', aliases: ['中合交流道'], category: '工程標的' },
-  { id: 'g-23', term: '市道', aliases: ['事道', '四道'], category: '道路編號', note: '如市道 143 / 市道 113' },
+  { id: 'g-23', term: '市道', aliases: [], contextAliases: ['事道', '四道'], category: '道路編號', note: '如市道 143 / 市道 113' },
 
   // 交通運輸模型與數據評估（來自 R118 會議）
   { id: 'g-11', term: '現況交通量', aliases: ['現況交量'], category: '交通評估', note: '服務水準等級 A–F' },
   { id: 'g-24', term: 'OD表', aliases: ['歐弟表', '歐迪表', 'OD標', '歐D表'], category: '交通模型', note: '旅次起迄矩陣表 (Origin-Destination)' },
-  { id: 'g-25', term: '區心', aliases: ['區新', '區星', '去心'], category: '交通模型', note: '交通分析分區中心點 (Centroid)' },
-  { id: 'g-26', term: '指派', aliases: ['紙派', '只派'], category: '交通模型', note: '路網交通量指派 (Traffic Assignment)' },
+  { id: 'g-25', term: '區心', aliases: ['區星'], contextAliases: ['區新', '去心'], category: '交通模型', note: '交通分析分區中心點 (Centroid)' },
+  { id: 'g-26', term: '指派', aliases: ['紙派'], contextAliases: ['只派'], category: '交通模型', note: '路網交通量指派 (Traffic Assignment)' },
   { id: 'g-27', term: '迭代', aliases: ['跌代', '疊帶', '疊代'], category: '交通模型', note: '模型迭代收斂平衡' },
-  { id: 'g-28', term: '模型推估', aliases: ['模型推骨', '模式推估'], category: '交通模型' },
-  { id: 'g-29', term: '自然成長', aliases: ['自然成長率'], category: '交通模型', note: '人口與旅次自然成長基準' },
+  { id: 'g-28', term: '模型推估', aliases: ['模型推骨'], contextAliases: ['模式推估'], category: '交通模型' },
+  { id: 'g-29', term: '自然成長', aliases: [], contextAliases: ['自然成長率'], category: '交通模型', note: '人口與旅次自然成長基準' },
   { id: 'g-30', term: '聯外線', aliases: ['連外線'], category: '交通模型', note: '對外聯外路網／區內線對照' },
 
   // 道路幾何設計與橋梁工程（來自城鄉局與中和交流道會議）
   { id: 'g-31', term: '套圖', aliases: ['套土', '套徒', '透圖'], category: '設計圖資', note: '地籍與現況圖資套疊確認' },
-  { id: 'g-32', term: '槽化', aliases: ['草化', '曹化'], category: '道路設計', note: '路口槽化島／槽化標線' },
-  { id: 'g-33', term: '漸變線', aliases: ['建變線', '見面線', '漸變段'], category: '道路設計', note: '車道加寬或匯入漸變段' },
+  { id: 'g-32', term: '槽化', aliases: ['曹化'], contextAliases: ['草化'], category: '道路設計', note: '路口槽化島／槽化標線' },
+  { id: 'g-33', term: '漸變線', aliases: ['建變線', '見面線'], contextAliases: ['漸變段'], category: '道路設計', note: '車道加寬或匯入漸變段' },
   { id: 'g-34', term: '轉彎軌跡', aliases: ['轉灣軌跡', '轉彎軌機'], category: '道路設計', note: '設計車輛掃掠軌跡檢核' },
-  { id: 'g-35', term: '匯入', aliases: ['會入', '繪入'], category: '道路設計', note: '匝道或支線匯入主線' },
+  { id: 'g-35', term: '匯入', aliases: ['繪入'], contextAliases: ['會入'], category: '道路設計', note: '匝道或支線匯入主線' },
   { id: 'g-36', term: '既有橋梁', aliases: ['既由橋梁', '既有橋樑'], category: '橋梁工程' },
-  { id: 'g-37', term: '局部加蓋', aliases: ['局部加蓋處理'], category: '橋梁工程', note: '橋面或溝渠局部加蓋銜接' },
+  { id: 'g-37', term: '局部加蓋', aliases: [], contextAliases: ['局部加蓋處理'], category: '橋梁工程', note: '橋面或溝渠局部加蓋銜接' },
 
   // 都市計畫、用地與專案管理
-  { id: 'g-38', term: '都計內', aliases: ['都記內', '都計區內'], category: '都市計畫', note: '都市計畫區內（對照：都計外）' },
-  { id: 'g-39', term: '都計外', aliases: ['都記外', '都計區外'], category: '都市計畫', note: '非都市土地範圍' },
+  { id: 'g-38', term: '都計內', aliases: ['都記內'], contextAliases: ['都計區內'], category: '都市計畫', note: '都市計畫區內（對照：都計外）' },
+  { id: 'g-39', term: '都計外', aliases: ['都記外'], contextAliases: ['都計區外'], category: '都市計畫', note: '非都市土地範圍' },
   { id: 'g-40', term: '用地取得', aliases: ['用第取得'], category: '土地權責', note: '拆遷與公私有地徵收協議' },
-  { id: 'g-41', term: '先規', aliases: ['先歸', '鮮規'], category: '計畫階段', note: '先期規劃階段' },
+  { id: 'g-41', term: '先規', aliases: ['鮮規'], contextAliases: ['先歸'], category: '計畫階段', note: '先期規劃階段' },
   { id: 'g-42', term: '河川地', aliases: ['合川地', '何川地'], category: '土地權責' },
   { id: 'g-43', term: 'Lessons Learned', aliases: ['listen learn', 'lesson learn'], category: '專案管理', note: '專案經驗回饋與檢討事項' },
 ]
 
+/**
+ * Earlier versions auto-replaced aliases that are also ordinary wording
+ * (e.g. 「增加31萬」→「增嘉31萬」). Moves those out of the automatic list for
+ * built-in terms already stored on the device or inside an old backup.
+ */
+export function migrateGlossaryTerm(term: GlossaryTerm): GlossaryTerm {
+  const risky = DEFAULT_GLOSSARY.find((g) => g.id === term.id && g.term === term.term)?.contextAliases
+  if (!risky || !term.aliases.some((a) => risky.includes(a))) return term
+  return {
+    ...term,
+    aliases: term.aliases.filter((a) => !risky.includes(a)),
+    contextAliases: [...new Set([...(term.contextAliases || []), ...risky])],
+  }
+}
+
 export function createDemoMeetings(): Meeting[] {
   const now = Date.now()
-  const today = new Date().toISOString().slice(0, 10)
+  const today = formatLocalDate()
 
   const demo1: Meeting = {
     id: 'demo-bazhang-review',
@@ -539,6 +555,10 @@ export async function initializeDatabaseIfEmpty(): Promise<void> {
     }
     localStorage.setItem(GLOSSARY_SEED_VERSION_KEY, CURRENT_GLOSSARY_SEED_VERSION)
   }
+
+  const stored = await db.glossary.toArray()
+  const migrated = stored.map(migrateGlossaryTerm).filter((g, i) => g !== stored[i])
+  if (migrated.length > 0) await db.glossary.bulkPut(migrated)
 
   const meetingCount = await db.meetings.count()
   if (meetingCount === 0) {

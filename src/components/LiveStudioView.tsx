@@ -31,7 +31,7 @@ import type {
   SpeakerRole,
   TranscriptEntry,
 } from '../types/meeting'
-import { useLiveRecorder } from '../hooks/useLiveRecorder'
+import type { LiveRecorder } from '../hooks/useLiveRecorder'
 import {
   crossCheckLivePresentationForReviewer,
   extractQuestionsFromLiveTranscript,
@@ -40,6 +40,7 @@ import {
   runPreMeetingPDFReview,
 } from '../services/aiService'
 import { applyGlossaryCorrections, formatTimecode, generateId } from '../utils/format'
+import { LevelMeter } from './RecordingBar'
 import { ReviewerInquiryBoard } from './ReviewerInquiryBoard'
 
 interface LiveStudioViewProps {
@@ -49,7 +50,11 @@ interface LiveStudioViewProps {
   settings: AISettings
   glossary: GlossaryTerm[]
   onUpdateMeeting: (updater: (prev: Meeting) => Meeting) => void
-  onSegmentAdded: (segment: AudioSegmentRecord) => void
+  recorder: LiveRecorder
+  speakerName: string
+  speakerRole: SpeakerRole
+  onSpeakerChange: (name: string, role: SpeakerRole) => void
+  onStartRecording: () => void
   onNotify: (msg: string) => void
   onGoToImport: () => void
   onGoToDocs: () => void
@@ -71,7 +76,11 @@ export function LiveStudioView({
   settings,
   glossary,
   onUpdateMeeting,
-  onSegmentAdded,
+  recorder,
+  speakerName,
+  speakerRole,
+  onSpeakerChange,
+  onStartRecording,
   onNotify,
   onGoToImport,
   onGoToDocs,
@@ -87,10 +96,6 @@ export function LiveStudioView({
   )
   const expectedCount = meeting.expectedParticipantCount ?? participants.length
 
-  const [speakerName, setSpeakerName] = useState(isReviewerMode ? '簡報單位' : '審查委員 A')
-  const [speakerRole, setSpeakerRole] = useState<SpeakerRole>(
-    isReviewerMode ? '業務單位' : settings.speakerDefaultRole || '審查委員'
-  )
   const [quickInput, setQuickInput] = useState('')
   const [questionFilter, setQuestionFilter] = useState<'all' | 'pending' | 'answered'>('all')
   const [mobilePane, setMobilePane] = useState<'transcript' | 'questions'>('questions')
@@ -101,16 +106,6 @@ export function LiveStudioView({
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const transcriptEndRef = useRef<HTMLDivElement | null>(null)
 
-  useEffect(() => {
-    if (isReviewerMode) {
-      setSpeakerName('簡報單位')
-      setSpeakerRole('業務單位')
-    } else {
-      setSpeakerName('審查委員 A')
-      setSpeakerRole(settings.speakerDefaultRole || '審查委員')
-    }
-  }, [isReviewerMode, settings.speakerDefaultRole])
-
   // Keyboard shortcuts 1-9 (when not focused inside an input/textarea/select) to switch speaker instantly
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -120,13 +115,12 @@ export function LiveStudioView({
       const idx = Number(e.key) - 1
       if (Number.isInteger(idx) && idx >= 0 && idx < participants.length && idx < 9) {
         const picked = participants[idx]
-        setSpeakerName(picked.name)
-        setSpeakerRole(picked.role)
+        onSpeakerChange(picked.name, picked.role)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [participants])
+  }, [participants, onSpeakerChange])
 
   const latestSegment = audioSegments[audioSegments.length - 1]
 
@@ -140,35 +134,15 @@ export function LiveStudioView({
     return () => URL.revokeObjectURL(url)
   }, [latestSegment?.id])
 
-  const recorder = useLiveRecorder({
-    meetingId: meeting.id,
-    initialOffsetSec: meeting.durationSec || 0,
-    glossary,
-    defaultSpeaker: speakerName,
-    defaultRole: speakerRole,
-    onTranscriptCommit: (entry) => {
-      onUpdateMeeting((prev) => ({
-        ...prev,
-        transcript: [...prev.transcript, entry],
-        updatedAt: Date.now(),
-      }))
-    },
-    onSegmentSaved: (seg) => {
-      onSegmentAdded(seg)
-    },
-    onDurationTick: (totalSec) => {
-      onUpdateMeeting((prev) => ({
-        ...prev,
-        durationSec: Math.max(prev.durationSec, totalSec),
-      }))
-    },
-  })
+  const isRecordingHere = recorder.recordingMeetingId === meeting.id
+  const isRecordingElsewhere = recorder.isRecording && !isRecordingHere
+  const currentSec = isRecordingHere ? recorder.positionSec : meeting.durationSec || 0
 
   useEffect(() => {
-    if (recorder.isRecording) {
+    if (isRecordingHere) {
       transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
     }
-  }, [meeting.transcript.length, recorder.isRecording])
+  }, [meeting.transcript.length, isRecordingHere])
 
   const pendingCount = useMemo(
     () => meeting.questions.filter((q) => q.status !== 'answered').length,
@@ -192,8 +166,8 @@ export function LiveStudioView({
     if (!text) return
     const targetRole = asRole || speakerRole
     const corrected = applyGlossaryCorrections(text, glossary)
-    const timestampSec = recorder.isRecording
-      ? (meeting.durationSec || 0)
+    const timestampSec = isRecordingHere
+      ? currentSec
       : (meeting.transcript[meeting.transcript.length - 1]?.timestampSec || 0) + 15
 
     const newEntry: TranscriptEntry = {
@@ -218,7 +192,7 @@ export function LiveStudioView({
     const text = quickInput.trim()
     if (!text) return
     const corrected = applyGlossaryCorrections(text, glossary)
-    const timestampSec = recorder.isRecording ? meeting.durationSec || 0 : 0
+    const timestampSec = isRecordingHere ? currentSec : 0
     const nextOrder = (meeting.reviewerInquiries || []).length + 1
     const newInquiry: ReviewerInquiry = {
       id: generateId('ri'),
@@ -455,7 +429,7 @@ export function LiveStudioView({
     const newQ: CommitteeQuestion = {
       id: generateId('q'),
       orderNo: meeting.questions.length + 1,
-      timestampSec: meeting.durationSec || 0,
+      timestampSec: currentSec,
       speaker: speakerName || '審查委員',
       category: '一般意見',
       pageRef: '',
@@ -510,20 +484,18 @@ export function LiveStudioView({
     audioRef.current.play().catch(() => {})
   }
 
-  const meterHeights = [0.4, 0.75, 1, 0.85, 0.55].map((w) =>
-    Math.max(4, Math.round(4 + recorder.audioLevel * w * 18))
-  )
-
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
       {/* Live Recorder Bar */}
       <div className="recorder-strip">
         <div className="recorder-controls">
-          {!recorder.isRecording ? (
+          {!isRecordingHere ? (
             <button
               id="btn-start-recording"
               className="btn btn-danger"
-              onClick={recorder.startRecording}
+              onClick={onStartRecording}
+              disabled={isRecordingElsewhere}
+              title={isRecordingElsewhere ? '另一場會議正在錄音' : undefined}
             >
               <Mic size={16} />
               開始即時錄音
@@ -550,17 +522,11 @@ export function LiveStudioView({
           )}
 
           <div className="record-timer" aria-label="錄音時間">
-            {recorder.isRecording && !recorder.isPaused && <span className="rec-dot" />}
-            {formatTimecode(recorder.isRecording ? recorder.elapsedSec : meeting.durationSec)}
+            {isRecordingHere && !recorder.isPaused && <span className="rec-dot" />}
+            {formatTimecode(isRecordingHere ? recorder.elapsedSec : meeting.durationSec)}
           </div>
 
-          {recorder.isRecording && (
-            <div className="level-meter" aria-hidden="true">
-              {meterHeights.map((h, i) => (
-                <span key={i} className="level-bar" style={{ height: `${h}px` }} />
-              ))}
-            </div>
-          )}
+          {isRecordingHere && <LevelMeter analyser={recorder.analyser} paused={recorder.isPaused} />}
 
           <div className="speaker-selector">
             <select
@@ -569,11 +535,9 @@ export function LiveStudioView({
               value={speakerRole}
               onChange={(e) => {
                 const role = e.target.value as SpeakerRole
-                setSpeakerRole(role)
-                if (role === '審查委員') setSpeakerName('審查委員 A')
-                else if (role === '主席／長官') setSpeakerName('主席／長官')
-                else if (role === '團隊旁白') setSpeakerName('我方團隊（旁白）')
-                else setSpeakerName(role)
+                const name =
+                  role === '審查委員' ? '審查委員 A' : role === '團隊旁白' ? '我方團隊（旁白）' : role
+                onSpeakerChange(name, role)
               }}
             >
               {SPEAKER_ROLES.map((r) => (
@@ -587,7 +551,7 @@ export function LiveStudioView({
               className="input-inline"
               style={{ width: 124 }}
               value={speakerName}
-              onChange={(e) => setSpeakerName(e.target.value)}
+              onChange={(e) => onSpeakerChange(e.target.value, speakerRole)}
               placeholder="發言人稱謂"
             />
           </div>
@@ -648,8 +612,7 @@ export function LiveStudioView({
                 type="button"
                 className={`speaker-chip ${isCurrent ? 'active' : ''} ${p.role === '團隊旁白' ? 'whisper-chip' : ''}`}
                 onClick={() => {
-                  setSpeakerName(p.name)
-                  setSpeakerRole(p.role)
+                  onSpeakerChange(p.name, p.role)
                 }}
                 title={
                   p.voiceHint
@@ -687,7 +650,7 @@ export function LiveStudioView({
       </div>
 
       {/* Status / Error Feedback */}
-      {(recorder.errorMessage || recorder.statusMessage) && (
+      {(recorder.errorMessage || (isRecordingHere && recorder.statusMessage)) && (
         <div style={{ padding: '8px 18px', background: 'var(--bg-surface)', borderBottom: '1px solid var(--border-subtle)' }}>
           {recorder.errorMessage ? (
             <div className="notice-banner error">{recorder.errorMessage}</div>
@@ -756,7 +719,7 @@ export function LiveStudioView({
           </div>
 
           <div className="pane-scroll">
-            {recorder.interimText && (
+            {isRecordingHere && recorder.interimText && (
               <div className="interim-box">
                 <Loader2 size={15} className="spin" style={{ marginTop: 3, flexShrink: 0 }} />
                 <div>

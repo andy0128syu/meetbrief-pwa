@@ -51,7 +51,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
               議錄助手 MeetBrief｜完整操作說明書
             </h2>
             <p className="card-subtitle">
-              純前端本地優先 PWA：所有錄音、PDF 書面資料、逐字稿與個人 AI 金鑰只保存於本機裝置，不經第三方伺服器。
+              純前端本地優先 PWA：所有錄音、PDF 書面資料、逐字稿與個人 AI 金鑰保存於本機裝置。使用 AI 功能時會傳送給你設定的 AI 服務；即時字幕依瀏覽器不同，聲音可能傳送至瀏覽器廠商的語音服務。
             </p>
           </div>
           <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>

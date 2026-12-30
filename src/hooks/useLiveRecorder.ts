@@ -41,46 +41,63 @@ interface WakeLockSentinelLike {
   release: () => Promise<void>
 }
 
-export interface UseLiveRecorderOptions {
+/** Fixed when recording starts, so switching tabs or meetings cannot redirect the recording. */
+export interface RecordingTarget {
   meetingId: string
-  initialOffsetSec: number
-  glossary: GlossaryTerm[]
-  defaultSpeaker: string
-  defaultRole: SpeakerRole
-  onTranscriptCommit: (entry: TranscriptEntry) => void
-  onSegmentSaved: (segment: AudioSegmentRecord) => void
-  onDurationTick: (totalSec: number) => void
+  startOffsetSec: number
+  firstSegmentNo: number
 }
 
+export interface UseLiveRecorderOptions {
+  glossary: GlossaryTerm[]
+  speaker: string
+  role: SpeakerRole
+  onTranscriptCommit: (meetingId: string, entry: TranscriptEntry) => void
+  onSegmentSaved: (segment: AudioSegmentRecord) => void
+  onDurationChange: (meetingId: string, totalSec: number) => void
+}
+
+const DURATION_SAVE_INTERVAL_SEC = 15
+
 export function useLiveRecorder(options: UseLiveRecorderOptions) {
-  const [isRecording, setIsRecording] = useState(false)
+  const [recordingMeetingId, setRecordingMeetingId] = useState<string | null>(null)
   const [isPaused, setIsPaused] = useState(false)
   const [elapsedSec, setElapsedSec] = useState(0)
+  const [startOffsetSec, setStartOffsetSec] = useState(0)
   const [interimText, setInterimText] = useState('')
-  const [audioLevel, setAudioLevel] = useState(0)
+  const [analyser, setAnalyser] = useState<AnalyserNode | null>(null)
   const [speechSupported, setSpeechSupported] = useState(true)
   const [statusMessage, setStatusMessage] = useState<string>('')
   const [errorMessage, setErrorMessage] = useState<string>('')
+  const [unsavedSegments, setUnsavedSegments] = useState<AudioSegmentRecord[]>([])
 
   const optionsRef = useRef(options)
   optionsRef.current = options
 
+  const targetRef = useRef<RecordingTarget | null>(null)
+  const startingRef = useRef(false)
   const streamRef = useRef<MediaStream | null>(null)
   const recorderRef = useRef<MediaRecorder | null>(null)
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
-  const analyserRef = useRef<AnalyserNode | null>(null)
-  const rafRef = useRef<number | null>(null)
   const timerRef = useRef<number | null>(null)
   const chunkRotateTimerRef = useRef<number | null>(null)
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null)
 
   const recordingActiveRef = useRef(false)
   const pausedRef = useRef(false)
-  const elapsedRef = useRef(0)
-  const chunkStartOffsetRef = useRef(0)
+  // Wall-clock based, so throttled background timers cannot make the timeline drift
+  const accumulatedMsRef = useRef(0)
+  const resumedAtRef = useRef(0)
+  const lastDurationSaveRef = useRef(0)
   const chunkIndexRef = useRef(1)
-  const mimeTypeRef = useRef('')
+  const unsavedRef = useRef<AudioSegmentRecord[]>([])
+
+  const getElapsedSec = useCallback(() => {
+    const running = recordingActiveRef.current && !pausedRef.current
+    const ms = accumulatedMsRef.current + (running ? performance.now() - resumedAtRef.current : 0)
+    return Math.floor(ms / 1000)
+  }, [])
 
   useEffect(() => {
     const win = window as WindowWithSpeech
@@ -88,43 +105,33 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
     setSpeechSupported(Boolean(Ctor))
   }, [])
 
-  const saveChunkBlob = useCallback(async (chunks: Blob[], startOffset: number, durationSec: number) => {
-    if (!chunks.length) return
-    const type = mimeTypeRef.current || chunks[0].type || 'audio/webm'
-    const blob = new Blob(chunks, { type })
-    if (blob.size < 256) return
-
-    const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm'
-    const seg: AudioSegmentRecord = {
-      id: generateId('seg'),
-      meetingId: optionsRef.current.meetingId,
-      fileName: `現場錄音分段_${String(chunkIndexRef.current).padStart(2, '0')}.${ext}`,
-      mimeType: type.split(';')[0],
-      sizeBytes: blob.size,
-      durationSec: Math.max(1, durationSec),
-      offsetSec: startOffset,
-      createdAt: Date.now(),
-      source: 'live-chunk',
-      blob,
+  const persistSegment = useCallback(async (seg: AudioSegmentRecord) => {
+    const queue = [...unsavedRef.current, seg]
+    const failed: AudioSegmentRecord[] = []
+    for (const item of queue) {
+      try {
+        await db.audioSegments.put(item)
+        optionsRef.current.onSegmentSaved(item)
+      } catch {
+        failed.push(item)
+      }
     }
-    chunkIndexRef.current += 1
-    await db.audioSegments.put(seg)
-    optionsRef.current.onSegmentSaved(seg)
+    // Another segment may have been queued while this one was being written
+    const handled = new Set(queue.map((item) => item.id))
+    unsavedRef.current = [...failed, ...unsavedRef.current.filter((item) => !handled.has(item.id))]
+    setUnsavedSegments(unsavedRef.current)
   }, [])
 
   const startRecorderSegment = useCallback(
     (stream: MediaStream) => {
-      if (typeof MediaRecorder === 'undefined') return
-      const mimeType = getBestRecorderMimeType()
-      mimeTypeRef.current = mimeType
-
+      const target = targetRef.current
+      if (typeof MediaRecorder === 'undefined' || !target) return
+      const requestedType = getBestRecorderMimeType()
       const chunks: Blob[] = []
-      const segStartElapsed = elapsedRef.current
-      const startOffset = optionsRef.current.initialOffsetSec + segStartElapsed
-      chunkStartOffsetRef.current = startOffset
+      const segStart = getElapsedSec()
 
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
+      const recorder = requestedType
+        ? new MediaRecorder(stream, { mimeType: requestedType })
         : new MediaRecorder(stream)
 
       recorder.ondataavailable = (ev) => {
@@ -134,20 +141,47 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
       }
 
       recorder.onstop = () => {
-        const segDur = Math.max(1, elapsedRef.current - segStartElapsed)
-        void saveChunkBlob(chunks, startOffset, segDur)
+        const type = requestedType || chunks[0]?.type || 'audio/webm'
+        const blob = new Blob(chunks, { type })
+        if (blob.size < 256) return
+        const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm'
+        const segmentNo = chunkIndexRef.current
+        chunkIndexRef.current += 1
+        void persistSegment({
+          id: generateId('seg'),
+          meetingId: target.meetingId,
+          fileName: `現場錄音分段_${String(segmentNo).padStart(2, '0')}.${ext}`,
+          mimeType: type.split(';')[0],
+          sizeBytes: blob.size,
+          durationSec: segmentDuration(),
+          offsetSec: target.startOffsetSec + segStart,
+          createdAt: Date.now(),
+          source: 'live-chunk',
+          blob,
+        })
+      }
+
+      // Measured when stop() is called: onstop fires later, possibly after a new recording began
+      let endSec: number | null = null
+      const segmentDuration = () => Math.max(1, (endSec ?? getElapsedSec()) - segStart)
+      const originalStop = recorder.stop.bind(recorder)
+      recorder.stop = () => {
+        endSec = getElapsedSec()
+        originalStop()
       }
 
       recorder.start(1000)
       recorderRef.current = recorder
     },
-    [saveChunkBlob]
+    [getElapsedSec, persistSegment]
   )
 
   const startSpeechRecognition = useCallback(() => {
     const win = window as WindowWithSpeech
     const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition
-    if (!Ctor) return
+    const target = targetRef.current
+    if (!Ctor || !target) return
+    let blocked = false
 
     try {
       const recognition = new Ctor()
@@ -165,14 +199,14 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
             const corrected = applyGlossaryCorrections(rawText, optionsRef.current.glossary)
             const entry: TranscriptEntry = {
               id: generateId('tr'),
-              timestampSec: optionsRef.current.initialOffsetSec + elapsedRef.current,
-              speaker: optionsRef.current.defaultSpeaker || '審查委員',
-              role: optionsRef.current.defaultRole || '審查委員',
+              timestampSec: target.startOffsetSec + getElapsedSec(),
+              speaker: optionsRef.current.speaker || '審查委員',
+              role: optionsRef.current.role || '審查委員',
               text: corrected,
               source: 'web-speech',
               isRefined: false,
             }
-            optionsRef.current.onTranscriptCommit(entry)
+            optionsRef.current.onTranscriptCommit(target.meetingId, entry)
           } else {
             interim += rawText
           }
@@ -182,15 +216,16 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
 
       recognition.onerror = (ev) => {
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+          blocked = true
           setStatusMessage('即時語音字幕權限受限，但背景錄音仍正常運作中。')
         }
       }
 
       recognition.onend = () => {
         setInterimText('')
-        if (recordingActiveRef.current && !pausedRef.current) {
+        if (!blocked && recordingActiveRef.current && !pausedRef.current) {
           setTimeout(() => {
-            if (recordingActiveRef.current && !pausedRef.current) {
+            if (recognitionRef.current === recognition && recordingActiveRef.current && !pausedRef.current) {
               try {
                 recognition.start()
               } catch {
@@ -206,9 +241,35 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
     } catch {
       setStatusMessage('目前瀏覽器不支援免費即時字幕，已啟用純錄音分段保護模式。')
     }
+  }, [getElapsedSec])
+
+  const requestWakeLock = useCallback(() => {
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> }
+    }
+    nav.wakeLock
+      ?.request('screen')
+      .then((sentinel) => {
+        if (recordingActiveRef.current) wakeLockRef.current = sentinel
+        else sentinel.release().catch(() => {})
+      })
+      .catch(() => {})
   }, [])
 
   const stopAllMedia = useCallback(() => {
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        recorderRef.current.stop()
+      } catch {
+        // ignore
+      }
+    }
+    recorderRef.current = null
+
+    if (recordingActiveRef.current && targetRef.current) {
+      const { meetingId, startOffsetSec: offset } = targetRef.current
+      optionsRef.current.onDurationChange(meetingId, offset + getElapsedSec())
+    }
     recordingActiveRef.current = false
     pausedRef.current = false
 
@@ -220,10 +281,6 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
       window.clearInterval(chunkRotateTimerRef.current)
       chunkRotateTimerRef.current = null
     }
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current)
-      rafRef.current = null
-    }
     if (recognitionRef.current) {
       try {
         recognitionRef.current.onend = null
@@ -233,36 +290,31 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
       }
       recognitionRef.current = null
     }
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      try {
-        recorderRef.current.stop()
-      } catch {
-        // ignore
-      }
-    }
-    recorderRef.current = null
-
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop())
+      streamRef.current.getTracks().forEach((t) => {
+        t.onended = null
+        t.stop()
+      })
       streamRef.current = null
     }
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => {})
       audioCtxRef.current = null
     }
-    analyserRef.current = null
     if (wakeLockRef.current) {
       wakeLockRef.current.release().catch(() => {})
       wakeLockRef.current = null
     }
 
-    setAudioLevel(0)
+    setAnalyser(null)
     setInterimText('')
-    setIsRecording(false)
+    setStatusMessage('')
+    setRecordingMeetingId(null)
     setIsPaused(false)
-  }, [])
+  }, [getElapsedSec])
 
-  const startRecording = useCallback(async () => {
+  const startRecording = useCallback(async (target: RecordingTarget) => {
+    if (recordingActiveRef.current || startingRef.current) return
     setErrorMessage('')
     setStatusMessage('')
 
@@ -271,6 +323,7 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
       return
     }
 
+    startingRef.current = true
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -280,67 +333,52 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
         },
       })
       streamRef.current = stream
+      targetRef.current = target
+      chunkIndexRef.current = target.firstSegmentNo
+      accumulatedMsRef.current = 0
+      resumedAtRef.current = performance.now()
+      lastDurationSaveRef.current = 0
       recordingActiveRef.current = true
       pausedRef.current = false
-      elapsedRef.current = 0
       setElapsedSec(0)
-      setIsRecording(true)
+      setStartOffsetSec(target.startOffsetSec)
+      setRecordingMeetingId(target.meetingId)
       setIsPaused(false)
 
-      // Request screen wake lock so mobile devices stay awake during long reviews
-      const navWithWakeLock = navigator as Navigator & {
-        wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> }
-      }
-      if (navWithWakeLock.wakeLock) {
-        navWithWakeLock.wakeLock
-          .request('screen')
-          .then((sentinel) => {
-            wakeLockRef.current = sentinel
-          })
-          .catch(() => {})
+      // Ask the browser not to evict recordings when the device runs low on space
+      navigator.storage?.persist?.().catch(() => {})
+      requestWakeLock()
+
+      for (const track of stream.getAudioTracks()) {
+        track.onended = () => {
+          if (!recordingActiveRef.current) return
+          stopAllMedia()
+          setErrorMessage('麥克風已中斷（可能是來電、拔除裝置或權限變更），已停止錄音並儲存先前內容。請重新開始錄音。')
+        }
       }
 
-      // Live audio level meter
       const AudioContextCtor =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       if (AudioContextCtor) {
         const ctx = new AudioContextCtor()
-        const source = ctx.createMediaStreamSource(stream)
-        const analyser = ctx.createAnalyser()
-        analyser.fftSize = 256
-        source.connect(analyser)
+        const node = ctx.createAnalyser()
+        node.fftSize = 256
+        ctx.createMediaStreamSource(stream).connect(node)
         audioCtxRef.current = ctx
-        analyserRef.current = analyser
-
-        const dataArray = new Uint8Array(analyser.frequencyBinCount)
-        const loop = () => {
-          if (!recordingActiveRef.current) return
-          if (!pausedRef.current && analyserRef.current) {
-            analyserRef.current.getByteTimeDomainData(dataArray)
-            let sum = 0
-            for (let i = 0; i < dataArray.length; i += 1) {
-              const v = (dataArray[i] - 128) / 128
-              sum += v * v
-            }
-            const rms = Math.sqrt(sum / dataArray.length)
-            setAudioLevel(Math.min(1, rms * 4.5))
-          } else {
-            setAudioLevel(0)
-          }
-          rafRef.current = requestAnimationFrame(loop)
-        }
-        rafRef.current = requestAnimationFrame(loop)
+        setAnalyser(node)
       }
 
       startRecorderSegment(stream)
       startSpeechRecognition()
 
       timerRef.current = window.setInterval(() => {
-        if (!pausedRef.current) {
-          elapsedRef.current += 1
-          setElapsedSec(elapsedRef.current)
-          optionsRef.current.onDurationTick(optionsRef.current.initialOffsetSec + elapsedRef.current)
+        if (pausedRef.current) return
+        const elapsed = getElapsedSec()
+        setElapsedSec(elapsed)
+        if (elapsed - lastDurationSaveRef.current >= DURATION_SAVE_INTERVAL_SEC) {
+          lastDurationSaveRef.current = elapsed
+          optionsRef.current.onDurationChange(target.meetingId, target.startOffsetSec + elapsed)
         }
       }, 1000)
 
@@ -354,19 +392,22 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
 
       setStatusMessage(
         speechSupported
-          ? '錄音中：免費即時字幕＋每分鐘本地自動分段備份已啟動'
-          : '錄音中：已啟動每分鐘本地自動分段備份（此瀏覽器無內建免費字幕，可隨時用 AI 轉譯音檔）'
+          ? '錄音中：即時字幕與每分鐘自動分段備份已啟動。可切換到其他分頁或會議，錄音不會中斷。'
+          : '錄音中：每分鐘自動分段備份已啟動（此瀏覽器無內建字幕，可隨時用 AI 轉譯音檔）'
       )
     } catch (err) {
       stopAllMedia()
       const msg = err instanceof Error ? err.message : '未知錯誤'
       setErrorMessage(`無法啟動麥克風錄音：${msg}`)
+    } finally {
+      startingRef.current = false
     }
-  }, [speechSupported, startRecorderSegment, startSpeechRecognition, stopAllMedia])
+  }, [getElapsedSec, requestWakeLock, speechSupported, startRecorderSegment, startSpeechRecognition, stopAllMedia])
 
   const togglePause = useCallback(() => {
     if (!recordingActiveRef.current) return
     if (!pausedRef.current) {
+      accumulatedMsRef.current += performance.now() - resumedAtRef.current
       pausedRef.current = true
       setIsPaused(true)
       if (recorderRef.current?.state === 'recording') {
@@ -378,9 +419,11 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
         } catch {
           // ignore
         }
+        recognitionRef.current = null
       }
       setStatusMessage('錄音已暫停（點擊繼續即可銜接）')
     } else {
+      resumedAtRef.current = performance.now()
       pausedRef.current = false
       setIsPaused(false)
       if (recorderRef.current?.state === 'paused') {
@@ -397,17 +440,53 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
     }
   }, [stopAllMedia])
 
+  const isRecording = recordingMeetingId !== null
+
+  useEffect(() => {
+    if (!isRecording && unsavedSegments.length === 0) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault()
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [isRecording, unsavedSegments.length])
+
+  // The browser drops the wake lock whenever the page is hidden
+  useEffect(() => {
+    if (!isRecording) return
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') requestWakeLock()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [isRecording, requestWakeLock])
+
+  const downloadUnsaved = useCallback(() => {
+    for (const seg of unsavedRef.current) {
+      const url = URL.createObjectURL(seg.blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = seg.fileName
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 10_000)
+    }
+  }, [])
+
   return {
     isRecording,
+    recordingMeetingId,
     isPaused,
     elapsedSec,
+    positionSec: startOffsetSec + elapsedSec,
     interimText,
-    audioLevel,
+    analyser,
     speechSupported,
     statusMessage,
     errorMessage,
+    unsavedSegments,
+    downloadUnsaved,
     startRecording,
     togglePause,
     stopRecording: stopAllMedia,
   }
 }
+
+export type LiveRecorder = ReturnType<typeof useLiveRecorder>

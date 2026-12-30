@@ -15,6 +15,7 @@ import type {
   SpeakerRole,
   TranscriptEntry,
 } from '../types/meeting'
+import { parseModelJson } from '../utils/json'
 import { applyGlossaryCorrections, formatTimecode, generateId, resolveAudioMimeType } from '../utils/format'
 
 export interface AudioProgressCallback {
@@ -41,8 +42,11 @@ function buildGlossaryPrompt(glossary: GlossaryTerm[]): string {
   if (!glossary.length) return ''
   const lines = glossary.map((g) => {
     const aliasText = g.aliases.length ? `（常見誤辨：${g.aliases.join('、')}）` : ''
+    const contextText = g.contextAliases?.length
+      ? `（以下說法請依上下文判斷，語意通順時勿更動：${g.contextAliases.join('、')}）`
+      : ''
     const noteText = g.note ? ` — ${g.note}` : ''
-    return `- ${g.term}${aliasText}${noteText}`
+    return `- ${g.term}${aliasText}${contextText}${noteText}`
   })
   return `\n【本專案專業術語詞庫（請務必優先採用正確專有名詞）】\n${lines.join('\n')}\n`
 }
@@ -53,21 +57,8 @@ function buildReferencePrompt(refs: ReferenceDoc[]): string {
   return `\n【事前上傳之簡報／計畫書參考資料】\n${blocks.join('\n\n')}\n`
 }
 
-function stripJsonFences(raw: string): string {
-  const trimmed = raw.trim()
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  if (fenceMatch) return fenceMatch[1].trim()
-  const firstBrace = trimmed.indexOf('{')
-  const lastBrace = trimmed.lastIndexOf('}')
-  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
-    return trimmed.slice(firstBrace, lastBrace + 1)
-  }
-  return trimmed
-}
-
 function safeParseJson<T>(raw: string): T {
-  const cleaned = stripJsonFences(raw)
-  return JSON.parse(cleaned) as T
+  return parseModelJson<T>(raw).value
 }
 
 export function hasConfiguredAIKey(settings: AISettings): boolean {
@@ -80,7 +71,6 @@ const GEMINI_FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
-  'gemini-helium',
 ]
 
 async function postGeminiGenerateContent(
@@ -305,7 +295,7 @@ async function uploadToGeminiFilesAPI(
   // Wait until file becomes ACTIVE
   let state = uploadJson.file?.state || 'PROCESSING'
   let attempts = 0
-  while (state === 'PROCESSING' && attempts < 45) {
+  while (state === 'PROCESSING' && attempts < 150) {
     onProgress?.('雲端 AI 正在解碼音訊軌...', Math.min(62, 45 + attempts))
     await new Promise((r) => setTimeout(r, 2000))
     const statusRes = await fetch(
@@ -323,17 +313,22 @@ async function uploadToGeminiFilesAPI(
     throw new Error('音檔雲端解碼失敗，請確認檔案未損毀或轉存為 m4a / mp3 / wav 後再試。')
   }
 
+  if (state === 'PROCESSING') {
+    throw new Error('雲端解碼音檔逾時，請稍後再試。')
+  }
+
   return { uri: fileUri, name: fileName }
 }
 
+interface RawTranscriptEntry {
+  timestampSec: number
+  speaker: string
+  role: SpeakerRole
+  text: string
+}
+
 interface AudioAnalysisPayload {
-  transcript: Array<{
-    timestampSec: number
-    speaker: string
-    role: SpeakerRole
-    text: string
-  }>
-  questions: Array<{
+  questions?: Array<{
     timestampSec: number
     speaker: string
     category: QuestionCategory
@@ -376,6 +371,66 @@ function normalizeCategory(cat?: string): QuestionCategory {
   return '一般意見'
 }
 
+const MAX_TRANSCRIPT_PASSES = 20
+const REFINE_BATCH_CHARS = 6000
+
+/**
+ * Asks for the transcript in as many passes as needed. When a reply hits the
+ * model's output limit, the finished entries are kept and the next pass
+ * continues from the last timestamp.
+ */
+async function transcribeInPasses(
+  requestPass: (resumeFromSec: number | null) => Promise<string>,
+  onPass?: (reachedSec: number) => void
+): Promise<{ entries: RawTranscriptEntry[]; incomplete: boolean }> {
+  const entries: RawTranscriptEntry[] = []
+  let resumeFrom: number | null = null
+
+  for (let pass = 0; pass < MAX_TRANSCRIPT_PASSES; pass += 1) {
+    let batch: RawTranscriptEntry[]
+    let truncated: boolean
+    try {
+      const parsed = parseModelJson<{ transcript?: RawTranscriptEntry[] }>(await requestPass(resumeFrom))
+      batch = (parsed.value.transcript || []).filter((t) => t?.text)
+      truncated = parsed.truncated
+    } catch (err) {
+      if (!entries.length) throw err
+      return { entries, incomplete: true }
+    }
+
+    const from: number = resumeFrom ?? -1
+    const seen = new Set(entries.filter((t) => t.timestampSec === from).map((t) => t.text))
+    const fresh = batch.filter((t) => {
+      const sec = Number(t.timestampSec) || 0
+      return sec > from || (sec === from && !seen.has(t.text))
+    })
+    entries.push(...fresh)
+    if (!truncated) return { entries, incomplete: false }
+    if (!fresh.length) return { entries, incomplete: true }
+
+    resumeFrom = fresh.reduce((max, t) => Math.max(max, Number(t.timestampSec) || 0), 0)
+    onPass?.(resumeFrom)
+  }
+  return { entries, incomplete: true }
+}
+
+function toTranscriptEntries(
+  raw: RawTranscriptEntry[],
+  offsetSec: number,
+  glossary: GlossaryTerm[],
+  isRefined: boolean
+): TranscriptEntry[] {
+  return raw.map((t) => ({
+    id: generateId('tr'),
+    timestampSec: Math.max(0, Math.round((Number(t.timestampSec) || 0) + offsetSec)),
+    speaker: t.speaker || '發言人',
+    role: normalizeRole(t.role),
+    text: applyGlossaryCorrections(t.text || '', glossary),
+    source: 'ai-audio',
+    isRefined,
+  }))
+}
+
 export async function transcribeAndAnalyzeAudioFile(params: {
   file: Blob
   fileName: string
@@ -387,37 +442,182 @@ export async function transcribeAndAnalyzeAudioFile(params: {
   participants?: Participant[]
   expectedParticipantCount?: number
   onProgress?: AudioProgressCallback
+  /** Called as soon as the transcript exists, so it survives a failure in the later analysis. */
+  onTranscript: (entries: TranscriptEntry[]) => void
 }): Promise<{
-  transcript: TranscriptEntry[]
   questions: CommitteeQuestion[]
-  summaryPatch?: Partial<MeetingSummary>
+  summaryPatch: Partial<MeetingSummary>
+  warnings: string[]
 }> {
-  const {
-    file,
-    fileName,
-    offsetSec = 0,
-    settings,
-    glossary,
-    referenceDocs,
-    meetingTitle,
-    participants,
-    expectedParticipantCount,
-    onProgress,
-  } = params
+  const { file, fileName, offsetSec = 0, settings, glossary, referenceDocs, meetingTitle, onProgress } = params
   const mimeType = resolveAudioMimeType(file, fileName)
+  const context = `${buildParticipantsPrompt(params.participants, params.expectedParticipantCount)}${buildGlossaryPrompt(glossary)}`
+  const warnings: string[] = []
 
-  const analysisPrompt = `你是台灣資深公共工程／交通／城鄉規劃顧問的審查會議秘書。
-請仔細聆聽這段會議錄音（會議名稱：「${meetingTitle}」），辨識不同人聲並輸出結構化 JSON（使用繁體中文台灣用語）。
-
-特別注意台灣審查會議的雙層收音特徵：
-1. 請將「正式委員／長官發言」與「麥克風旁我方團隊低聲討論的旁白」明確區分（role 標記為「團隊旁白」）。
-2. 委員常連續條列第 1、2、3... 點並提到具體頁碼（如計畫書第 9 頁、目錄第三大項）、評估表分數、或法規民國年份（如 114 年版、113 年 1 月版），請務必逐條拆解為獨立的 questions 項目，絕不可合併漏掉！
-3. 如果旁邊有「團隊旁白」線索（例如「這版已更新」「前陣子改過了」），請填入對應問題的 teamHint，並在 spokenReplyDraft 巧妙結合參考資料與旁白線索，寫出禮貌、精準、可直接於審查會現場口頭朗讀的回覆草稿。
-${buildParticipantsPrompt(participants, expectedParticipantCount)}${buildGlossaryPrompt(glossary)}${buildReferencePrompt(referenceDocs)}
+  const transcriptRules = `請將「正式委員／長官發言」與「麥克風旁我方團隊低聲討論的旁白」明確區分（旁白的 role 標記為「團隊旁白」）。
+${context}
 請嚴格回傳以下 JSON 格式（不要包含任何多餘說明文字）：
 {
   "transcript": [
-    { "timestampSec": 0, "speaker": "審查委員 A", "role": "審查委員", "text": "逐字稿內容..." }
+    { "timestampSec": 0, "speaker": "審查委員 A", "role": "審查委員|主席／長官|業務單位|我方團隊|團隊旁白|未指定", "text": "逐字稿內容..." }
+  ]
+}`
+
+  let transcript: TranscriptEntry[]
+
+  if (settings.provider === 'gemini') {
+    const apiKey = settings.geminiApiKey.trim()
+    if (!apiKey) throw new Error('尚未設定 Gemini API Key，請先至「設定與詞庫」填入。')
+    const model = settings.geminiModel || DEFAULT_GEMINI_MODEL
+
+    let audioPart: Record<string, unknown>
+    let uploadedFileName: string | null = null
+
+    // Use inline base64 for <= 12 MB, resumable Gemini Files API for larger recordings
+    if (file.size <= 12 * 1024 * 1024) {
+      onProgress?.('編碼音訊檔案...', 25)
+      audioPart = { inlineData: { mimeType, data: await blobToBase64(file) } }
+    } else {
+      const uploaded = await uploadToGeminiFilesAPI(apiKey, file, mimeType, fileName, onProgress)
+      uploadedFileName = uploaded.name
+      audioPart = { fileData: { mimeType, fileUri: uploaded.uri } }
+    }
+
+    try {
+      onProgress?.('AI 正在轉譯逐字稿並分辨發言人...', 60)
+      const { entries, incomplete } = await transcribeInPasses(
+        async (resumeFrom) => {
+          const resumeRule =
+            resumeFrom === null
+              ? '請從頭到尾完整轉譯，不要省略或摘要。'
+              : `前段已完成。請只轉譯音檔第 ${resumeFrom} 秒（${formatTimecode(resumeFrom)}）之後的內容直到結尾，timestampSec 仍以整個音檔開頭為 0 計算。`
+          const res = await postGeminiGenerateContent(
+            apiKey,
+            model,
+            {
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    audioPart,
+                    {
+                      text: `你是台灣資深公共工程／交通／城鄉規劃顧問的審查會議秘書。請聆聽會議錄音（會議名稱：「${meetingTitle}」），辨識不同人聲並輸出逐字稿（繁體中文台灣用語）。\n${resumeRule}\n${transcriptRules}`,
+                    },
+                  ],
+                },
+              ],
+              generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
+            },
+            'Gemini 音訊轉譯失敗'
+          )
+          const data = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+          }
+          return data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+        },
+        (reached) => onProgress?.(`音檔較長，已轉譯到 ${formatTimecode(reached)}，繼續處理後段...`, 65)
+      )
+      if (incomplete) {
+        const last = entries.reduce((max, t) => Math.max(max, Number(t.timestampSec) || 0), 0)
+        warnings.push(`逐字稿只完成到音檔約 ${formatTimecode(last)}，後段請分割音檔後再轉譯。`)
+      }
+      transcript = toTranscriptEntries(entries, offsetSec, glossary, true)
+    } finally {
+      // Best-effort cleanup of temporary uploaded file on Gemini
+      if (uploadedFileName) cleanupGeminiFiles(apiKey, [uploadedFileName])
+    }
+  } else {
+    // OpenAI-compatible path: Whisper transcription -> LLM refinement in batches
+    const baseUrl = (settings.openaiBaseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')
+    const apiKey = settings.openaiApiKey.trim()
+    onProgress?.('上傳音檔至 Whisper 語音辨識引擎...', 30)
+
+    const formData = new FormData()
+    formData.append('file', file, fileName)
+    formData.append('model', 'whisper-1')
+    formData.append('language', 'zh')
+    formData.append('response_format', 'verbose_json')
+
+    const whisperRes = await fetch(`${baseUrl}/audio/transcriptions`, {
+      method: 'POST',
+      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      body: formData,
+    })
+    if (!whisperRes.ok) {
+      const errText = await whisperRes.text()
+      throw new Error(`Whisper 轉譯失敗 (${whisperRes.status})：${errText.slice(0, 240)}`)
+    }
+    const whisperData = (await whisperRes.json()) as {
+      text?: string
+      segments?: Array<{ start: number; text: string }>
+    }
+    const segments: RawTranscriptEntry[] = (
+      whisperData.segments?.length ? whisperData.segments : [{ start: 0, text: whisperData.text || '' }]
+    )
+      .filter((seg) => seg.text.trim())
+      .map((seg) => ({ timestampSec: seg.start, speaker: '發言人', role: '未指定', text: seg.text.trim() }))
+
+    const batches: RawTranscriptEntry[][] = []
+    let size = Infinity
+    for (const seg of segments) {
+      if (size + seg.text.length > REFINE_BATCH_CHARS) {
+        batches.push([])
+        size = 0
+      }
+      batches[batches.length - 1].push(seg)
+      size += seg.text.length
+    }
+
+    transcript = []
+    let unrefined = 0
+    for (const [i, batch] of batches.entries()) {
+      onProgress?.(`AI 精修逐字稿 (${i + 1}/${batches.length})...`, 45 + Math.round((i / batches.length) * 25))
+      const lines = batch.map((t) => `[${Math.round(t.timestampSec)}] ${t.text}`).join('\n')
+      let refined: RawTranscriptEntry[] | null = null
+      try {
+        const { value, truncated } = parseModelJson<{ transcript?: RawTranscriptEntry[] }>(
+          await callOpenAICompatibleText(
+            settings,
+            `請為會議「${meetingTitle}」的語音辨識結果修正錯字與標點並判斷發言人，不要省略或摘要。每行開頭的數字是 timestampSec。\n${transcriptRules}\n\n【語音辨識內容】\n${lines}`
+          )
+        )
+        if (!truncated && value.transcript?.length) refined = value.transcript
+      } catch {
+        // The raw recognition text is kept below
+      }
+      if (!refined) unrefined += 1
+      transcript.push(...toTranscriptEntries(refined ?? batch, offsetSec, glossary, refined !== null))
+    }
+    if (unrefined > 0) {
+      warnings.push(`${unrefined} 段逐字稿未能由 AI 精修，已保留原始辨識內容。`)
+    }
+  }
+
+  if (!transcript.length) {
+    return { questions: [], summaryPatch: {}, warnings: [...warnings, '音檔中沒有辨識到發言內容。'] }
+  }
+  params.onTranscript(transcript)
+
+  onProgress?.('AI 正在抽取委員意見、回覆草稿與會議重點...', 82)
+  try {
+    const transcriptLines = transcript
+      .map((t) => `[${t.timestampSec}] ${t.speaker}(${t.role}): ${t.text}`)
+      .join('\n')
+    const raw = await callLLMText(
+      settings,
+      `你是台灣資深公共工程／交通／城鄉規劃顧問的審查會議秘書。請閱讀會議「${meetingTitle}」的逐字稿（每行開頭的數字是 timestampSec），輸出結構化 JSON（繁體中文台灣用語）。
+
+特別注意：
+1. 委員常連續條列第 1、2、3... 點並提到具體頁碼（如計畫書第 9 頁、目錄第三大項）、評估表分數、或法規民國年份（如 114 年版、113 年 1 月版），請逐條拆解為獨立的 questions 項目，絕對不要合併或遺漏。
+2. 如果附近有「團隊旁白」線索（例如「這版已更新」「前陣子改過了」），請填入對應問題的 teamHint，並在 spokenReplyDraft 結合參考資料與旁白線索，寫出禮貌、精準、可直接於現場朗讀的口頭回覆。
+${context}${buildReferencePrompt(referenceDocs)}
+請嚴格回傳以下 JSON 格式（不要包含任何多餘說明文字）：
+{
+  "executiveSummary": "200字內的會議重點摘要",
+  "keyDecisions": ["決議事項1", "決議事項2"],
+  "policyHighlights": ["政策方向或跨單位協調重點"],
+  "actionItems": [
+    { "horizon": "立即辦理|短期|中期|長期", "task": "具體待辦工作", "owner": "負責組別", "dueDate": "建議期程" }
   ],
   "questions": [
     {
@@ -431,137 +631,31 @@ ${buildParticipantsPrompt(participants, expectedParticipantCount)}${buildGlossar
       "spokenReplyDraft": "適合現場口頭回覆的完整說帖（禮貌、有條理、2-4 句）",
       "formalResponse": "適合填入公部門審查意見回覆對照表的正式辦理情形（以『遵照辦理。...』或『敬悉。...』開頭）"
     }
-  ],
-  "executiveSummary": "200字內的會議重點摘要",
-  "keyDecisions": ["決議事項1", "決議事項2"],
-  "policyHighlights": ["政策方向或跨單位協調重點"],
-  "actionItems": [
-    { "horizon": "立即辦理|短期|中期|長期", "task": "具體待辦工作", "owner": "負責組別", "dueDate": "建議期程" }
   ]
-}`
+}
 
-  if (settings.provider === 'gemini') {
-    const apiKey = settings.geminiApiKey.trim()
-    if (!apiKey) throw new Error('尚未設定 Gemini API Key，請先至「設定與詞庫」填入。')
-    const model = settings.geminiModel || DEFAULT_GEMINI_MODEL
-
-    let audioPart: Record<string, unknown>
-    let uploadedFileName: string | null = null
-
-    // Use inline base64 for <= 12 MB, resumable Gemini Files API for larger recordings
-    if (file.size <= 12 * 1024 * 1024) {
-      onProgress?.('編碼音訊檔案...', 25)
-      const base64 = await blobToBase64(file)
-      audioPart = { inlineData: { mimeType, data: base64 } }
-    } else {
-      const uploaded = await uploadToGeminiFilesAPI(apiKey, file, mimeType, fileName, onProgress)
-      uploadedFileName = uploaded.name
-      audioPart = { fileData: { mimeType, fileUri: uploaded.uri } }
-    }
-
-    try {
-      onProgress?.('AI 正在轉譯逐字稿、辨識委員意見與生成回覆草稿...', 70)
-      const res = await postGeminiGenerateContent(
-        apiKey,
-        model,
-        {
-          contents: [{ role: 'user', parts: [audioPart, { text: analysisPrompt }] }],
-          generationConfig: {
-            temperature: 0.2,
-            responseMimeType: 'application/json',
-          },
-        },
-        'Gemini 音訊轉譯失敗'
-      )
-
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-      }
-      const rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
-      onProgress?.('整理結構化會議紀錄與對照表...', 92)
-      const parsed = safeParseJson<AudioAnalysisPayload>(rawText)
-
-      return mapPayloadToRecords(parsed, offsetSec, glossary)
-    } finally {
-      // Best-effort cleanup of temporary uploaded file on Gemini
-      if (uploadedFileName) {
-        fetch(`https://generativelanguage.googleapis.com/v1beta/${uploadedFileName}`, {
-          method: 'DELETE',
-          headers: { 'x-goog-api-key': apiKey },
-        }).catch(() => {})
-      }
-    }
-  } else {
-    // OpenAI-compatible path: Whisper transcription -> LLM extraction
-    const baseUrl = (settings.openaiBaseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')
-    const apiKey = settings.openaiApiKey.trim()
-    onProgress?.('上傳音檔至 Whisper 語音辨識引擎...', 30)
-
-    const formData = new FormData()
-    formData.append('file', file, fileName)
-    formData.append('model', 'whisper-1')
-    formData.append('language', 'zh')
-    formData.append('response_format', 'verbose_json')
-
-    const headers: Record<string, string> = {}
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`
-
-    const whisperRes = await fetch(`${baseUrl}/audio/transcriptions`, {
-      method: 'POST',
-      headers,
-      body: formData,
-    })
-
-    if (!whisperRes.ok) {
-      const errText = await whisperRes.text()
-      throw new Error(`Whisper 轉譯失敗 (${whisperRes.status})：${errText.slice(0, 240)}`)
-    }
-
-    const whisperData = (await whisperRes.json()) as {
-      text?: string
-      segments?: Array<{ start: number; text: string }>
-    }
-
-    const rawTranscriptLines = (whisperData.segments || []).length
-      ? whisperData.segments!.map((s) => `[${formatTimecode(s.start)}] ${s.text.trim()}`).join('\n')
-      : whisperData.text || ''
-
-    onProgress?.('正在透過 AI 精修逐字稿與抽取委員提問...', 70)
-    const rawJson = await callOpenAICompatibleText(
-      settings,
-      `${analysisPrompt}\n\n【原始語音辨識內容如下】\n${rawTranscriptLines}`,
-      true
+【會議逐字稿】
+${transcriptLines}`
     )
-    onProgress?.('整理結構化會議紀錄與對照表...', 92)
-    const parsed = safeParseJson<AudioAnalysisPayload>(rawJson)
-    return mapPayloadToRecords(parsed, offsetSec, glossary)
+    const { value, truncated } = parseModelJson<AudioAnalysisPayload>(raw)
+    if (truncated) warnings.push('委員意見較多，AI 回覆未完整，請對照逐字稿檢查是否有遺漏。')
+    return { ...mapAnalysisToRecords(value, glossary), warnings }
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : '未知錯誤'
+    warnings.push(`委員意見與摘要未能產生（${reason}），可稍後在「會議現場」重新抓取提問。`)
+    return { questions: [], summaryPatch: {}, warnings }
   }
 }
 
-function mapPayloadToRecords(
+function mapAnalysisToRecords(
   parsed: AudioAnalysisPayload,
-  offsetSec: number,
   glossary: GlossaryTerm[]
-): {
-  transcript: TranscriptEntry[]
-  questions: CommitteeQuestion[]
-  summaryPatch?: Partial<MeetingSummary>
-} {
+): { questions: CommitteeQuestion[]; summaryPatch: Partial<MeetingSummary> } {
   const now = Date.now()
-  const transcript: TranscriptEntry[] = (parsed.transcript || []).map((t) => ({
-    id: generateId('tr'),
-    timestampSec: Math.max(0, Math.round((t.timestampSec || 0) + offsetSec)),
-    speaker: t.speaker || '發言人',
-    role: normalizeRole(t.role),
-    text: applyGlossaryCorrections(t.text || '', glossary),
-    source: 'ai-audio',
-    isRefined: true,
-  }))
-
   const questions: CommitteeQuestion[] = (parsed.questions || []).map((q, idx) => ({
     id: generateId('q'),
     orderNo: idx + 1,
-    timestampSec: Math.max(0, Math.round((q.timestampSec || 0) + offsetSec)),
+    timestampSec: Math.max(0, Math.round(q.timestampSec || 0)),
     speaker: q.speaker || '審查委員',
     category: normalizeCategory(q.category),
     pageRef: q.pageRef || '',
@@ -591,7 +685,7 @@ function mapPayloadToRecords(
     }))
   }
 
-  return { transcript, questions, summaryPatch }
+  return { questions, summaryPatch }
 }
 
 /**
@@ -618,8 +712,9 @@ export async function extractQuestionsFromLiveTranscript(params: {
     }
   }
 
+  // Already refined entries are context only: echoing hours of text back would hit the output limit
   const transcriptBlock = meeting.transcript
-    .map((t) => `{"id":"${t.id}","time":"${formatTimecode(t.timestampSec)}","sec":${t.timestampSec},"speaker":"${t.speaker}","role":"${t.role}","text":${JSON.stringify(t.text)}}`)
+    .map((t) => `{"id":"${t.id}","time":"${formatTimecode(t.timestampSec)}","sec":${t.timestampSec},"speaker":"${t.speaker}","role":"${t.role}","refined":${Boolean(t.isRefined)},"text":${JSON.stringify(t.text)}}`)
     .join('\n')
 
   const existingSummary = meeting.questions
@@ -628,7 +723,7 @@ export async function extractQuestionsFromLiveTranscript(params: {
 
   const prompt = `你是台灣工程顧問審查會議即時助理。以下是剛透過瀏覽器語音辨識產生的現場逐字稿（可能有些錯字或未標點）。
 請完成兩件事：
-1. 根據專業術語詞庫修正錯字、加上正確標點，並判斷哪些屬於「審查委員／主席長官」正式意見，哪些屬於「團隊旁白」。
+1. 只針對 "refined":false 的句子放入 refinedEntries（"refined":true 的句子僅供參考，請勿回傳），根據專業術語詞庫修正錯字、加上正確標點，並判斷哪些屬於「審查委員／主席長官」正式意見，哪些屬於「團隊旁白」。
 2. 擷取尚未列在「已追蹤提問」中的新委員／長官提問與審查意見（若有第1點、第2點...請逐條拆開），同時產出適合現場立刻口頭回覆的 spokenReplyDraft 與公部門對照表 formalResponse。
 
 【會議名稱】${meeting.title}

@@ -1572,3 +1572,24 @@ button {
   }
 }
 
+
+/* Persistent recording indicator */
+.recording-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 18px;
+  background: var(--danger-soft);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.recording-bar-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}

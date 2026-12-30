@@ -33,7 +33,6 @@ interface SettingsGlossaryViewProps {
 const DEFAULT_MODEL_OPTIONS = [
   { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite（推薦：免費額度高、長音檔高速轉譯）' },
   { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash（高精準度多模態語音與審查分析）' },
-  { id: 'gemini-helium', label: 'gemini-helium（最新旗艦推理：複雜政策與回覆草稿）' },
   { id: 'gemini-3.6-flash', label: 'gemini-3.6-flash（穩定版多模態轉譯）' },
 ]
 
@@ -170,10 +169,10 @@ export function SettingsGlossaryView({
             <div>
               <h1 className="card-title">
                 <KeyRound size={18} />
-                雲端 AI 引擎設定（純前端本地加密保存）
+                雲端 AI 引擎設定
               </h1>
               <p className="card-subtitle">
-                金鑰僅儲存在你的瀏覽器本機，直接與官方 AI API 通訊，完全不經過第三方伺服器。不填金鑰仍可使用免費即時字幕、手動紀錄與 Word／Excel 匯出。
+                金鑰僅儲存在你的瀏覽器本機，以未加密方式保存，請勿在共用電腦上填入。使用 AI 功能時，音檔、逐字稿與書面資料會直接傳送給你選擇的 AI 服務。不填金鑰仍可使用免費即時字幕、手動紀錄與 Word／Excel 匯出。
               </p>
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -206,6 +205,14 @@ export function SettingsGlossaryView({
             <div>
               <strong>推薦使用 Google Gemini API：</strong>
               可於 Google AI Studio（<code>aistudio.google.com/apikey</code>）免費申請個人 API Key，支援直接上傳最高 <strong>2GB 長時數 .m4a／.mp3／.wav 錄音檔</strong>進行高精度台灣用語轉譯與委員提問抽取！
+            </div>
+          </div>
+
+          <div className="notice-banner warning" style={{ marginBottom: 16 }}>
+            <ShieldCheck size={17} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <strong>機密會議請勿使用免費金鑰：</strong>
+              依 Google 條款，免費額度送出的內容可能用於改善產品並由人工審閱，不應提交機密或個人資料。處理機關未公開資料時，請改用已啟用付費的專案金鑰或機關核可的服務。
             </div>
           </div>
 
@@ -369,6 +376,11 @@ export function SettingsGlossaryView({
                 <div>
                   <div style={{ fontWeight: 700, fontSize: 13.5 }}>{item.term}</div>
                   <div style={{ fontSize: 11.5, color: 'var(--accent)', marginTop: 2 }}>{item.category}</div>
+                  {item.contextAliases && item.contextAliases.length > 0 && (
+                    <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                      僅供 AI 依上下文判斷：{item.contextAliases.join('、')}
+                    </div>
+                  )}
                   {item.aliases.length > 0 && (
                     <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 3 }}>
                       誤辨校正：{item.aliases.join('、')}
@@ -413,11 +425,11 @@ export function SettingsGlossaryView({
               className="btn btn-secondary"
               onClick={() => {
                 exportFullBackupJson(meetings, glossary)
-                onNotify('已下載完整 JSON 備份檔！')
+                onNotify('已下載 JSON 備份檔（不含音檔與 PDF）')
               }}
             >
               <Download size={15} />
-              匯出完整備份 (.json)
+              匯出文字備份 (.json，不含音檔與 PDF)
             </button>
 
             <input

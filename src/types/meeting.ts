@@ -168,7 +168,10 @@ export interface AudioSegmentRecord {
 export interface GlossaryTerm {
   id: string
   term: string
+  /** Misrecognitions that are always safe to replace automatically. */
   aliases: string[]
+  /** Misrecognitions that are also ordinary wording; only given to the AI to judge in context. */
+  contextAliases?: string[]
   category: string
   note?: string
 }

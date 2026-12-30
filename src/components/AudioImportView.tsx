@@ -125,7 +125,8 @@ export function AudioImportView({
     setProgressPercent(8)
 
     try {
-      const { transcript, questions, summaryPatch } = await transcribeAndAnalyzeAudioFile({
+      let transcriptCount = 0
+      const { questions, summaryPatch, warnings } = await transcribeAndAnalyzeAudioFile({
         file: seg.blob,
         fileName: seg.fileName,
         offsetSec: seg.offsetSec,
@@ -139,6 +140,15 @@ export function AudioImportView({
           setProgressStage(stage)
           setProgressPercent(pct)
         },
+        onTranscript: (entries) => {
+          transcriptCount = entries.length
+          onUpdateMeeting((prev) => ({
+            ...prev,
+            durationSec: Math.max(prev.durationSec, seg.offsetSec + seg.durationSec),
+            transcript: [...prev.transcript, ...entries],
+            updatedAt: Date.now(),
+          }))
+        },
       })
 
       onUpdateMeeting((prev) => {
@@ -149,18 +159,20 @@ export function AudioImportView({
         ]
         return {
           ...prev,
-          durationSec: Math.max(prev.durationSec, seg.durationSec),
-          transcript: [...prev.transcript, ...transcript],
           questions: mergedQuestions,
           summary: {
             ...prev.summary,
-            ...(summaryPatch?.executiveSummary
-              ? { executiveSummary: summaryPatch.executiveSummary }
+            ...(summaryPatch.executiveSummary
+              ? {
+                  executiveSummary: [prev.summary.executiveSummary, summaryPatch.executiveSummary]
+                    .filter(Boolean)
+                    .join('\n'),
+                }
               : {}),
-            ...(summaryPatch?.keyDecisions?.length
+            ...(summaryPatch.keyDecisions?.length
               ? { keyDecisions: [...prev.summary.keyDecisions, ...summaryPatch.keyDecisions] }
               : {}),
-            ...(summaryPatch?.policyHighlights?.length
+            ...(summaryPatch.policyHighlights?.length
               ? {
                   policyHighlights: [
                     ...prev.summary.policyHighlights,
@@ -168,7 +180,7 @@ export function AudioImportView({
                   ],
                 }
               : {}),
-            ...(summaryPatch?.actionItems?.length
+            ...(summaryPatch.actionItems?.length
               ? { actionItems: [...prev.summary.actionItems, ...summaryPatch.actionItems] }
               : {}),
             updatedAt: Date.now(),
@@ -179,8 +191,9 @@ export function AudioImportView({
 
       setProgressPercent(100)
       onNotify(
-        `轉譯完成！已新增 ${transcript.length} 段逐字稿與 ${questions.length} 項委員審查意見。`
+        `轉譯完成！已新增 ${transcriptCount} 段逐字稿與 ${questions.length} 項委員審查意見。`
       )
+      if (warnings.length > 0) setLastError(warnings.join('\n'))
     } catch (err) {
       const msg = `音檔轉譯失敗：${err instanceof Error ? err.message : '未知錯誤'}`
       setLastError(msg)
@@ -293,7 +306,7 @@ export function AudioImportView({
               拖曳錄音檔到此處，或點擊選擇多個檔案
             </div>
             <div style={{ fontSize: 13, color: 'var(--ink-muted)', marginTop: 4 }}>
-              所有檔案均先安全保存於本機瀏覽器 IndexedDB，不會上傳至第三方中介伺服器
+              所有檔案均先安全保存於本機瀏覽器 IndexedDB，只有按下 AI 轉譯時才會傳送給你設定的 AI 服務
             </div>
             <div className="format-chips">
               {FORMAT_LIST.map((ext) => (

@@ -21,17 +21,47 @@ export function formatFileSize(bytes: number): string {
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[i]}`
 }
 
-export function applyGlossaryCorrections(text: string, glossary: GlossaryTerm[]): string {
-  let result = text
+/** Calendar date in the user's own time zone (toISOString would give the UTC date). */
+export function formatLocalDate(date: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+interface GlossaryMatcher {
+  pattern: RegExp | null
+  replacements: Map<string, string>
+}
+
+const matcherCache = new WeakMap<GlossaryTerm[], GlossaryMatcher>()
+
+function getGlossaryMatcher(glossary: GlossaryTerm[]): GlossaryMatcher {
+  const cached = matcherCache.get(glossary)
+  if (cached) return cached
+
+  const replacements = new Map<string, string>()
   for (const item of glossary) {
-    if (!item.aliases || item.aliases.length === 0) continue
-    for (const alias of item.aliases) {
+    for (const alias of item.aliases || []) {
       const trimmed = alias.trim()
-      if (!trimmed) continue
-      result = result.split(trimmed).join(item.term)
+      if (trimmed && !replacements.has(trimmed)) replacements.set(trimmed, item.term)
     }
   }
-  return result
+  // Correct terms match themselves, so an alias inside a correct term is never rewritten
+  for (const item of glossary) {
+    if (item.term) replacements.set(item.term, item.term)
+  }
+  const keys = [...replacements.keys()].sort((a, b) => b.length - a.length)
+  const pattern = keys.length
+    ? new RegExp(keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g')
+    : null
+  const matcher = { pattern, replacements }
+  matcherCache.set(glossary, matcher)
+  return matcher
+}
+
+export function applyGlossaryCorrections(text: string, glossary: GlossaryTerm[]): string {
+  const { pattern, replacements } = getGlossaryMatcher(glossary)
+  if (!pattern) return text
+  return text.replace(pattern, (hit) => replacements.get(hit) ?? hit)
 }
 
 const EXTENSION_MIME_MAP: Record<string, string> = {

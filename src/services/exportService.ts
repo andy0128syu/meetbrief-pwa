@@ -14,7 +14,7 @@ import {
 } from 'docx'
 import * as XLSX from 'xlsx'
 import type { GlossaryTerm, Meeting } from '../types/meeting'
-import { formatTimecode } from '../utils/format'
+import { formatLocalDate, formatTimecode } from '../utils/format'
 
 function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob)
@@ -471,7 +471,7 @@ export function exportFullBackupJson(meetings: Meeting[], glossary: GlossaryTerm
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: 'application/json;charset=utf-8',
   })
-  const dateStr = new Date().toISOString().slice(0, 10)
+  const dateStr = formatLocalDate()
   downloadBlob(blob, `議錄助手MeetBrief_本地備份_${dateStr}.json`)
 }
 

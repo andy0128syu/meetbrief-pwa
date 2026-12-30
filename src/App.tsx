@@ -13,12 +13,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AudioImportView } from './components/AudioImportView'
 import { InstallModal } from './components/InstallModal'
 import { LiveStudioView } from './components/LiveStudioView'
 import { MinutesExportView } from './components/MinutesExportView'
 import { ParticipantsModal } from './components/ParticipantsModal'
+import { RecordingBar } from './components/RecordingBar'
 import { SettingsGlossaryView } from './components/SettingsGlossaryView'
 import { UserManualModal } from './components/UserManualModal'
 import {
@@ -27,7 +28,9 @@ import {
   db,
   initializeDatabaseIfEmpty,
   loadAISettings,
+  migrateGlossaryTerm,
 } from './db/database'
+import { useLiveRecorder } from './hooks/useLiveRecorder'
 import { usePWAInstall } from './hooks/usePWAInstall'
 import { hasConfiguredAIKey } from './services/aiService'
 import type {
@@ -38,8 +41,14 @@ import type {
   GlossaryTerm,
   Meeting,
   ReferenceFileRecord,
+  SpeakerRole,
 } from './types/meeting'
-import { generateId } from './utils/format'
+import { formatLocalDate, generateId } from './utils/format'
+
+interface ActiveSpeaker {
+  name: string
+  role: SpeakerRole
+}
 
 function createBlankMeeting(title = '新審查／工作會議', roleMode: AppRoleMode = 'team'): Meeting {
   const now = Date.now()
@@ -49,7 +58,7 @@ function createBlankMeeting(title = '新審查／工作會議', roleMode: AppRol
     projectCode: '',
     meetingType: '審查會議',
     location: '',
-    dateStr: new Date().toISOString().slice(0, 10),
+    dateStr: formatLocalDate(),
     createdAt: now,
     updatedAt: now,
     durationSec: 0,
@@ -85,6 +94,8 @@ export default function App() {
   const [participantsModalTab, setParticipantsModalTab] = useState<'roster' | 'rename' | null>(null)
   const [toastMsg, setToastMsg] = useState<string | null>(null)
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
+
+  const [speakers, setSpeakers] = useState<Record<string, ActiveSpeaker>>({})
 
   const pwa = usePWAInstall()
 
@@ -161,24 +172,84 @@ export default function App() {
     return activeMeeting.questions.filter((q) => q.status !== 'answered').length
   }, [activeMeeting])
 
-  const handleUpdateActiveMeeting = useCallback(
-    (updater: (prev: Meeting) => Meeting) => {
-      setMeetings((prevList) => {
-        const targetId = activeMeetingId || prevList[0]?.id
-        if (!targetId) return prevList
-        return prevList.map((m) => {
-          if (m.id !== targetId) return m
-          const updated = updater(m)
-          void db.meetings.put(updated)
-          return updated
-        })
+  const updateMeetingById = useCallback((id: string, updater: (prev: Meeting) => Meeting) => {
+    setMeetings((prevList) =>
+      prevList.map((m) => {
+        if (m.id !== id) return m
+        const updated = updater(m)
+        void db.meetings.put(updated)
+        return updated
       })
-    },
-    [activeMeetingId]
+    )
+  }, [])
+
+  const activeId = activeMeeting?.id ?? ''
+
+  const handleUpdateActiveMeeting = useCallback(
+    (updater: (prev: Meeting) => Meeting) => updateMeetingById(activeId, updater),
+    [activeId, updateMeetingById]
   )
+
+  const activeIdRef = useRef(activeId)
+  useEffect(() => {
+    activeIdRef.current = activeId
+  }, [activeId])
+
+  // Recordings and imports can finish after the user has moved on to another meeting
+  const handleSegmentAdded = useCallback((seg: AudioSegmentRecord) => {
+    if (seg.meetingId !== activeIdRef.current) return
+    setAudioSegments((prev) => [...prev.filter((item) => item.id !== seg.id), seg])
+  }, [])
+
+  const getSpeaker = (meeting: Meeting | null | undefined): ActiveSpeaker => {
+    if (meeting && speakers[meeting.id]) return speakers[meeting.id]
+    return meeting?.roleMode === 'reviewer'
+      ? { name: '簡報單位', role: '業務單位' }
+      : { name: '審查委員 A', role: settings.speakerDefaultRole || '審查委員' }
+  }
+
+  const handleSpeakerChange = useCallback(
+    (name: string, role: SpeakerRole) =>
+      setSpeakers((prev) => ({ ...prev, [activeId]: { name, role } })),
+    [activeId]
+  )
+
+  const [recordingId, setRecordingId] = useState<string | null>(null)
+  const recordingMeeting = meetings.find((m) => m.id === recordingId)
+  const recordingSpeaker = getSpeaker(recordingMeeting)
+
+  // Lives at app level: switching tabs or meetings must never interrupt a recording
+  const recorder = useLiveRecorder({
+    glossary,
+    speaker: recordingSpeaker.name,
+    role: recordingSpeaker.role,
+    onTranscriptCommit: (meetingId, entry) =>
+      updateMeetingById(meetingId, (prev) => ({
+        ...prev,
+        transcript: [...prev.transcript, entry],
+        updatedAt: Date.now(),
+      })),
+    onSegmentSaved: handleSegmentAdded,
+    onDurationChange: (meetingId, totalSec) =>
+      updateMeetingById(meetingId, (prev) => ({
+        ...prev,
+        durationSec: Math.max(prev.durationSec, totalSec),
+      })),
+  })
+
+  const handleStartRecording = () => {
+    if (!activeMeeting) return
+    setRecordingId(activeMeeting.id)
+    void recorder.startRecording({
+      meetingId: activeMeeting.id,
+      startOffsetSec: activeMeeting.durationSec || 0,
+      firstSegmentNo: audioSegments.filter((seg) => seg.source === 'live-chunk').length + 1,
+    })
+  }
 
   const handleSwitchRoleMode = (nextMode: AppRoleMode) => {
     if (!activeMeeting || (activeMeeting.roleMode || 'team') === nextMode) return
+    setSpeakers(({ [activeMeeting.id]: _previous, ...rest }) => rest)
     handleUpdateActiveMeeting((prev) => ({
       ...prev,
       roleMode: nextMode,
@@ -217,6 +288,10 @@ export default function App() {
 
   const handleDeleteMeeting = async (id: string) => {
     setPendingDeleteId(null)
+    if (recorder.recordingMeetingId === id) {
+      showToast('此會議正在錄音，請先結束錄音再移除')
+      return
+    }
     await db.meetings.delete(id)
     await db.audioSegments.where('meetingId').equals(id).delete()
     await db.referenceFiles.where('meetingId').equals(id).delete()
@@ -239,6 +314,10 @@ export default function App() {
   const handleClearDemos = async () => {
     const demoIds = meetings.filter((m) => m.isDemo).map((m) => m.id)
     if (!demoIds.length) return
+    if (recorder.recordingMeetingId && demoIds.includes(recorder.recordingMeetingId)) {
+      showToast('範例會議正在錄音，請先結束錄音再清除')
+      return
+    }
     for (const id of demoIds) {
       await db.meetings.delete(id)
       await db.audioSegments.where('meetingId').equals(id).delete()
@@ -262,8 +341,9 @@ export default function App() {
   }
 
   const handleImportBackup = async (importedMeetings: Meeting[], importedGlossary: GlossaryTerm[]) => {
+    if (recorder.isRecording) throw new Error('錄音進行中，請先結束錄音再還原備份')
     await db.meetings.bulkPut(importedMeetings)
-    await db.glossary.bulkPut(importedGlossary)
+    await db.glossary.bulkPut(importedGlossary.map(migrateGlossaryTerm))
     const allMeetings = await db.meetings.orderBy('updatedAt').reverse().toArray()
     const allGlossary = await db.glossary.toArray()
     setMeetings(allMeetings)
@@ -272,6 +352,10 @@ export default function App() {
   }
 
   const handleResetDemos = async () => {
+    if (recorder.isRecording) {
+      showToast('錄音進行中，請先結束錄音再載入範例')
+      return
+    }
     const demos = createDemoMeetings()
     await db.meetings.bulkPut(demos)
     const allMeetings = await db.meetings.orderBy('updatedAt').reverse().toArray()
@@ -586,6 +670,34 @@ export default function App() {
           </div>
         </header>
 
+        {recorder.isRecording &&
+          (activeTab !== 'live' || recorder.recordingMeetingId !== activeMeeting.id) && (
+            <RecordingBar
+              recorder={recorder}
+              meetingTitle={recordingMeeting?.title || ''}
+              onReturn={() => {
+                if (recorder.recordingMeetingId) setActiveMeetingId(recorder.recordingMeetingId)
+                setActiveTab('live')
+              }}
+            />
+          )}
+
+        {recorder.unsavedSegments.length > 0 && (
+          <div className="notice-banner error" role="alert" style={{ alignItems: 'center' }}>
+            <span style={{ flex: 1 }}>
+              有 {recorder.unsavedSegments.length} 段錄音無法存入瀏覽器（可能是空間不足），關閉網頁後會遺失。請立即下載，並清理舊音檔。
+            </span>
+            <button type="button" className="btn btn-danger btn-sm" onClick={recorder.downloadUnsaved}>
+              <Download size={14} />
+              下載未存錄音
+            </button>
+          </div>
+        )}
+
+        {recorder.errorMessage && activeTab !== 'live' && (
+          <div className="notice-banner error" role="alert">{recorder.errorMessage}</div>
+        )}
+
         <main className="workspace-body">
           {activeTab === 'live' && (
             <LiveStudioView
@@ -595,7 +707,11 @@ export default function App() {
               settings={settings}
               glossary={glossary}
               onUpdateMeeting={handleUpdateActiveMeeting}
-              onSegmentAdded={(seg) => setAudioSegments((prev) => [...prev, seg])}
+              recorder={recorder}
+              speakerName={getSpeaker(activeMeeting).name}
+              speakerRole={getSpeaker(activeMeeting).role}
+              onSpeakerChange={handleSpeakerChange}
+              onStartRecording={handleStartRecording}
               onNotify={showToast}
               onGoToImport={() => setActiveTab('import')}
               onGoToDocs={() => setActiveTab('minutes')}
@@ -611,7 +727,7 @@ export default function App() {
               glossary={glossary}
               onUpdateMeeting={handleUpdateActiveMeeting}
               onCreateMeetingWithAudio={handleCreateMeetingWithAudio}
-              onSegmentAdded={(seg) => setAudioSegments((prev) => [...prev, seg])}
+              onSegmentAdded={handleSegmentAdded}
               onSegmentDeleted={(id) =>
                 setAudioSegments((prev) => prev.filter((item) => item.id !== id))
               }
