@@ -327,7 +327,7 @@ export function SettingsGlossaryView({
                 id="term-name"
                 value={newTerm}
                 onChange={(e) => setNewTerm(e.target.value)}
-                placeholder="例：人行總顧問、嘉68、標誌標線號誌設置規則"
+                placeholder="例：服務水準、槽化、標誌標線號誌設置規則"
               />
             </div>
             <div className="field">
@@ -454,7 +454,7 @@ export function SettingsGlossaryView({
 
             <button type="button" className="btn btn-ghost" onClick={onResetDemos}>
               <RotateCcw size={15} />
-              重新載入實務示範會議
+              重新載入虛構範例會議
             </button>
           </div>
         </section>

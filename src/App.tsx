@@ -362,7 +362,7 @@ export default function App() {
     setMeetings(allMeetings)
     setActiveMeetingId(demos[0].id)
     setActiveTab('live')
-    showToast('已重新載入兩組實務審查會議範例！')
+    showToast('已重新載入兩組虛構會議範例！')
   }
 
   const aiReady = hasConfiguredAIKey(settings)

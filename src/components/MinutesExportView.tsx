@@ -357,7 +357,7 @@ export function MinutesExportView({
                 onChange={(e) =>
                   onUpdateMeeting((prev) => ({ ...prev, projectCode: e.target.value, updatedAt: Date.now() }))
                 }
-                placeholder="例：R118 / 八掌二橋、嘉68"
+                placeholder="例：A-01 / 星河路人行環境改善"
               />
             </div>
             <div className="field">

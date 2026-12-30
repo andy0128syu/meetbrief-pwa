@@ -456,7 +456,7 @@ export function ParticipantsModal({
                   style={{ flex: 1, minWidth: 200 }}
                   value={presetNameInput}
                   onChange={(e) => setPresetNameInput(e.target.value)}
-                  placeholder="輸入範本名稱（例：國土署審查常用名單）..."
+                  placeholder="輸入範本名稱（例：期末審查常用名單）..."
                 />
                 <button type="button" className="btn btn-secondary btn-sm" onClick={handleSavePreset}>
                   <BookmarkPlus size={14} />
