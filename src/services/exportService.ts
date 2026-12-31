@@ -16,7 +16,7 @@ import * as XLSX from 'xlsx'
 import type { AudioSegmentRecord, GlossaryTerm, Meeting } from '../types/meeting'
 import { formatLocalDate, formatTimecode } from '../utils/format'
 
-export function downloadBlob(blob: Blob, filename: string): void {
+export function downloadBlob(blob: Blob, filename: string, keepMs = 1000): void {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -24,7 +24,7 @@ export function downloadBlob(blob: Blob, filename: string): void {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  setTimeout(() => URL.revokeObjectURL(url), keepMs)
 }
 
 export function sanitizeFileName(name: string): string {

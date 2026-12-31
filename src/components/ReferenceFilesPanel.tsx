@@ -16,7 +16,7 @@ import type {
   ReferenceDocKind,
   ReferenceFileRecord,
 } from '../types/meeting'
-import { hasConfiguredAIKey, runPreMeetingPDFReview } from '../services/aiService'
+import { digestReferenceFile, hasConfiguredAIKey, runPreMeetingPDFReview } from '../services/aiService'
 import { formatFileSize, generateId } from '../utils/format'
 
 interface ReferenceFilesPanelProps {
@@ -52,6 +52,7 @@ export function ReferenceFilesPanel({
   const [isAuditing, setIsAuditing] = useState(false)
   const [progressStage, setProgressStage] = useState('')
   const [progressPercent, setProgressPercent] = useState(0)
+  const [digestingId, setDigestingId] = useState<string | null>(null)
   const [auditError, setAuditError] = useState<string | null>(null)
 
   const handleFiles = async (files: FileList | File[]) => {
@@ -71,7 +72,7 @@ export function ReferenceFilesPanel({
               {
                 id: generateId('ref'),
                 title: `[${docKind}] ${f.name}`,
-                content: text.slice(0, 20000),
+                content: text.slice(0, 200_000),
                 addedAt: Date.now(),
               },
             ],
@@ -150,6 +151,54 @@ export function ReferenceFilesPanel({
     }
   }
 
+  const digestOf = (id: string) => meeting.referenceDocs.find((d) => d.sourceFileId === id)
+  const canDigest = settings.provider === 'gemini' && hasConfiguredAIKey(settings)
+  const undigested = referenceFiles.filter((rf) => !digestOf(rf.id)).length
+
+  const handleDigest = async (rf: ReferenceFileRecord) => {
+    if (!canDigest) {
+      onNotify('擷取 PDF 重點需要 Gemini API Key，請先到「設定與詞庫」填入')
+      return
+    }
+    setAuditError(null)
+    setDigestingId(rf.id)
+    setProgressStage(`讀取「${rf.fileName}」...`)
+    setProgressPercent(10)
+    try {
+      const { content, pages, incomplete } = await digestReferenceFile({
+        file: rf,
+        settings,
+        glossary,
+        onProgress: (stage, pct) => {
+          setProgressStage(stage)
+          setProgressPercent(pct)
+        },
+      })
+      onUpdateMeeting((prev) => ({
+        ...prev,
+        referenceDocs: [
+          ...prev.referenceDocs.filter((d) => d.sourceFileId !== rf.id),
+          {
+            id: generateId('ref'),
+            title: `[${rf.docKind}] ${rf.fileName}`,
+            content,
+            addedAt: Date.now(),
+            sourceFileId: rf.id,
+          },
+        ],
+        updatedAt: Date.now(),
+      }))
+      onNotify(`已擷取 ${pages} 頁重點，之後的回覆小抄會引用並標示頁碼`)
+      if (incomplete) setAuditError(`「${rf.fileName}」只讀到部分頁面（共 ${pages} 頁有內容），可稍後按「重新擷取」。`)
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : '擷取 PDF 重點失敗')
+    } finally {
+      setDigestingId(null)
+      setProgressStage('')
+      setProgressPercent(0)
+    }
+  }
+
   const handleDownload = (rf: ReferenceFileRecord) => {
     const url = URL.createObjectURL(rf.blob)
     const a = document.createElement('a')
@@ -164,6 +213,11 @@ export function ReferenceFilesPanel({
   const handleDelete = async (id: string) => {
     await db.referenceFiles.delete(id)
     onReferenceFileDeleted(id)
+    onUpdateMeeting((prev) => ({
+      ...prev,
+      referenceDocs: prev.referenceDocs.filter((d) => d.sourceFileId !== id),
+      updatedAt: Date.now(),
+    }))
     onNotify('已移除此書面參考檔案')
   }
 
@@ -180,7 +234,7 @@ export function ReferenceFilesPanel({
           <p className="card-subtitle">
             {isReviewerMode
               ? '上傳廠商提送的報告書 PDF 或簡報 PDF，會前即可點「AI 書面預審」先列出初審提問，開會中更可與現場口頭簡報即時交叉比對抓漏！'
-              : '上傳計畫書 PDF 或簡報 PDF 作為本案背景知識，檔案僅保存在本機瀏覽器中。'}
+              : '上傳計畫書或簡報 PDF 後按「擷取重點」，回覆小抄就會引用內容並標示頁碼。檔案保存在本機；只有按下擷取或預審時，才會傳送給 Gemini。'}
           </p>
         </div>
 
@@ -203,7 +257,7 @@ export function ReferenceFilesPanel({
             type="button"
             className="btn btn-primary btn-sm"
             onClick={handlePreReview}
-            disabled={isAuditing || (referenceFiles.length === 0 && meeting.referenceDocs.length === 0)}
+            disabled={isAuditing || digestingId !== null || (referenceFiles.length === 0 && meeting.referenceDocs.length === 0)}
           >
             {isAuditing ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
             {hasConfiguredAIKey(settings) ? 'AI 書面預審（生成初審提問）' : '建立本地預審清單'}
@@ -248,7 +302,7 @@ export function ReferenceFilesPanel({
         </div>
       </div>
 
-      {isAuditing && (
+      {(isAuditing || digestingId !== null) && (
         <div style={{ marginBottom: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
             <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -280,6 +334,12 @@ export function ReferenceFilesPanel({
         </div>
       )}
 
+      {!isReviewerMode && undigested > 0 && (
+        <div className="notice-banner warning" style={{ marginBottom: 14 }}>
+          有 {undigested} 份 PDF 尚未擷取重點，AI 回覆目前不會參考這些檔案。
+        </div>
+      )}
+
       {referenceFiles.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {referenceFiles.map((rf) => (
@@ -291,10 +351,20 @@ export function ReferenceFilesPanel({
                   <div style={{ fontSize: 12, color: 'var(--ink-muted)', display: 'flex', gap: 8 }}>
                     <span className="cat-badge">{rf.docKind}</span>
                     <span>{formatFileSize(rf.sizeBytes)}</span>
+                    {digestOf(rf.id) && <span>已擷取重點</span>}
                   </div>
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => handleDigest(rf)}
+                  disabled={digestingId !== null || isAuditing}
+                >
+                  {digestingId === rf.id ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+                  {digestOf(rf.id) ? '重新擷取' : '擷取重點'}
+                </button>
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"

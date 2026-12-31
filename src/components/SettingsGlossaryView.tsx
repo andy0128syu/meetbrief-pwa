@@ -16,8 +16,9 @@ import { useRef, useState } from 'react'
 import { DEFAULT_GLOSSARY, db, saveAISettings } from '../db/database'
 import type { AIProvider, AISettings, GlossaryTerm, Meeting } from '../types/meeting'
 import { fetchAvailableGeminiModels, testAIConnection } from '../services/aiService'
-import { exportFullBackupJson } from '../services/exportService'
-import { generateId } from '../utils/format'
+import { type RestoreResult, createFullBackup } from '../services/backupService'
+import { downloadBlob, exportFullBackupJson } from '../services/exportService'
+import { formatFileSize, generateId } from '../utils/format'
 
 interface SettingsGlossaryViewProps {
   settings: AISettings
@@ -25,7 +26,9 @@ interface SettingsGlossaryViewProps {
   meetings: Meeting[]
   onSettingsChange: (next: AISettings) => void
   onGlossaryChange: (next: GlossaryTerm[]) => void
-  onImportBackup: (meetings: Meeting[], glossary: GlossaryTerm[]) => Promise<void>
+  activeMeeting: Meeting
+  isRecording: boolean
+  onRestoreBackup: (file: File, onProgress: (message: string) => void) => Promise<RestoreResult>
   onResetDemos: () => Promise<void>
   onNotify: (msg: string) => void
 }
@@ -42,7 +45,9 @@ export function SettingsGlossaryView({
   meetings,
   onSettingsChange,
   onGlossaryChange,
-  onImportBackup,
+  activeMeeting,
+  isRecording,
+  onRestoreBackup,
   onResetDemos,
   onNotify,
 }: SettingsGlossaryViewProps) {
@@ -54,6 +59,8 @@ export function SettingsGlossaryView({
   const [newAliases, setNewAliases] = useState('')
   const [newCategory, setNewCategory] = useState('工程術語')
   const [newNote, setNewNote] = useState('')
+  const [backupStage, setBackupStage] = useState<string | null>(null)
+  const [backupResult, setBackupResult] = useState<{ ok: boolean; msg: string } | null>(null)
   const backupInputRef = useRef<HTMLInputElement | null>(null)
 
   const updateSettings = (patch: Partial<AISettings>) => {
@@ -146,17 +153,41 @@ export function SettingsGlossaryView({
     onNotify('已還原預設工程／公部門審查術語詞庫')
   }
 
-  const handleBackupFileChange = async (file: File) => {
+  const handleFullBackup = async (meetingId: string | null) => {
+    setBackupResult(null)
+    setBackupStage('準備備份...')
     try {
-      const text = await file.text()
-      const data = JSON.parse(text) as { meetings?: Meeting[]; glossary?: GlossaryTerm[] }
-      if (!Array.isArray(data.meetings)) {
-        throw new Error('備份檔格式不正確，找不到 meetings 資料')
-      }
-      await onImportBackup(data.meetings, Array.isArray(data.glossary) ? data.glossary : glossary)
-      onNotify(`已成功還原 ${data.meetings.length} 筆會議紀錄！`)
+      const { blob, fileName } = await createFullBackup(meetingId, setBackupStage)
+      downloadBlob(blob, fileName, 10 * 60_000)
+      setBackupResult({
+        ok: true,
+        msg: `已產生「${fileName}」（${formatFileSize(blob.size)}）。請確認檔案已出現在下載資料夾，再清除 App 內的任何資料。`,
+      })
     } catch (err) {
-      onNotify(`匯入備份失敗：${err instanceof Error ? err.message : 'JSON 格式錯誤'}`)
+      setBackupResult({ ok: false, msg: `備份失敗：${err instanceof Error ? err.message : '未知錯誤'}` })
+    } finally {
+      setBackupStage(null)
+    }
+  }
+
+  const handleBackupFileChange = async (file: File) => {
+    setBackupResult(null)
+    setBackupStage('讀取備份檔...')
+    try {
+      const { restored, keptNewer, files } = await onRestoreBackup(file, setBackupStage)
+      setBackupResult({
+        ok: true,
+        msg: `已還原 ${restored} 場會議、${files} 個錄音或書面檔案。${
+          keptNewer ? `另有 ${keptNewer} 場因本機內容較新而保留原樣；若要改用備份版本，請先刪除該會議再還原。` : ''
+        }`,
+      })
+    } catch (err) {
+      setBackupResult({
+        ok: false,
+        msg: `還原失敗，本機資料未變更：${err instanceof SyntaxError ? '檔案格式不正確' : err instanceof Error ? err.message : '未知錯誤'}`,
+      })
+    } finally {
+      setBackupStage(null)
     }
   }
 
@@ -411,15 +442,35 @@ export function SettingsGlossaryView({
             <div>
               <h2 className="card-title">
                 <Database size={18} />
-                本機資料管理與跨裝置轉移（手機 ↔ 電腦）
+                本機備份與還原
               </h2>
               <p className="card-subtitle">
-                因為採純前端本機優先架構，你可以隨時匯出 JSON 備份檔，將手機上的會議紀錄與自訂詞庫秒傳到電腦繼續整理。
+                完整備份會把會議紀錄、錄音、PDF、詞庫與名單存成一個 .zip 檔，下載到這台裝置，不會上傳到任何地方。檔案未加密且不含 AI 金鑰，後續如何交付請依資安規定由人員判斷。
               </p>
             </div>
           </div>
 
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              id="btn-backup-all"
+              type="button"
+              className="btn btn-primary"
+              disabled={backupStage !== null || isRecording}
+              onClick={() => void handleFullBackup(null)}
+            >
+              {backupStage !== null ? <Loader2 size={15} className="spin" /> : <Download size={15} />}
+              完整備份全部會議 (.zip)
+            </button>
+            <button
+              id="btn-backup-current"
+              type="button"
+              className="btn btn-secondary"
+              disabled={backupStage !== null || isRecording}
+              onClick={() => void handleFullBackup(activeMeeting.id)}
+            >
+              <Download size={15} />
+              只備份目前這場會議
+            </button>
             <button
               type="button"
               className="btn btn-secondary"
@@ -435,7 +486,7 @@ export function SettingsGlossaryView({
             <input
               ref={backupInputRef}
               type="file"
-              accept=".json"
+              accept=".zip,.json"
               style={{ display: 'none' }}
               onChange={(e) => {
                 const file = e.target.files?.[0]
@@ -446,10 +497,11 @@ export function SettingsGlossaryView({
             <button
               type="button"
               className="btn btn-secondary"
+              disabled={backupStage !== null || isRecording}
               onClick={() => backupInputRef.current?.click()}
             >
               <Upload size={15} />
-              匯入備份檔還原
+              還原備份 (.zip / .json)
             </button>
 
             <button type="button" className="btn btn-ghost" onClick={onResetDemos}>
@@ -457,6 +509,17 @@ export function SettingsGlossaryView({
               重新載入虛構範例會議
             </button>
           </div>
+          {isRecording && (
+            <div className="notice-banner info" style={{ marginTop: 14 }}>錄音進行中，結束錄音後才能備份或還原。</div>
+          )}
+          {backupStage && (
+            <div className="notice-banner info" role="status" style={{ marginTop: 14 }}>{backupStage}</div>
+          )}
+          {backupResult && (
+            <div id="backup-result" className={`notice-banner ${backupResult.ok ? 'success' : 'error'}`} style={{ marginTop: 14 }}>
+              {backupResult.msg}
+            </div>
+          )}
         </section>
       </div>
     </div>

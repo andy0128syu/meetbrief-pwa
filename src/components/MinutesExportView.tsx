@@ -154,7 +154,7 @@ export function MinutesExportView({
         {
           id: generateId('ref'),
           title: file.name,
-          content: text.slice(0, 18000),
+          content: text.slice(0, 200_000),
           addedAt: Date.now(),
         },
       ],
@@ -911,7 +911,7 @@ export function MinutesExportView({
                       <Trash2 size={13} />
                     </button>
                   </div>
-                  <div style={{ fontSize: 13, color: 'var(--ink-secondary)', whiteSpace: 'pre-wrap' }}>
+                  <div style={{ fontSize: 13, color: 'var(--ink-secondary)', whiteSpace: 'pre-wrap', maxHeight: 260, overflowY: 'auto' }}>
                     {doc.content}
                   </div>
                 </div>

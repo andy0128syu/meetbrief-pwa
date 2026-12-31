@@ -115,6 +115,8 @@ export interface ReferenceDoc {
   title: string
   content: string
   addedAt: number
+  /** Set when this is the AI's page-by-page digest of an uploaded PDF. */
+  sourceFileId?: string
 }
 
 export interface Participant {

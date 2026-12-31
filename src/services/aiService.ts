@@ -19,6 +19,7 @@ import { AIServiceError, DEFAULT_GEMINI_MODEL, type GeminiRequestOptions, postGe
 import { isOfficialOpenAI, transcribeWithOpenAI } from './openaiTranscription'
 import { splitAudio } from '../utils/audioSplit'
 import { parseModelJson } from '../utils/json'
+import { selectReferenceText } from '../utils/referenceSelect'
 import { applyGlossaryCorrections, formatTimecode, generateId, resolveAudioMimeType } from '../utils/format'
 
 export interface AudioProgressCallback {
@@ -54,10 +55,44 @@ function buildGlossaryPrompt(glossary: GlossaryTerm[]): string {
   return `\n【本專案專業術語詞庫（請務必優先採用正確專有名詞）】\n${lines.join('\n')}\n`
 }
 
-function buildReferencePrompt(refs: ReferenceDoc[]): string {
+const REFERENCE_CHARS = 30_000
+const LIVE_REFERENCE_CHARS = 10_000
+
+function buildReferencePrompt(refs: ReferenceDoc[], query: string, budget = REFERENCE_CHARS): string {
   if (!refs.length) return ''
-  const blocks = refs.map((r, i) => `### 參考資料 ${i + 1}：${r.title}\n${r.content.slice(0, 6000)}`)
-  return `\n【事前上傳之簡報／計畫書參考資料】\n${blocks.join('\n\n')}\n`
+  const { text, partial } = selectReferenceText(refs, query, budget)
+  if (!text) return ''
+  const note = partial ? '（資料較長，以下只列出與本次內容最相關的段落；未列出不代表原文沒有）\n' : ''
+  return `\n【事前上傳之簡報／計畫書參考資料】\n${note}${text}\n引用上述資料時請註明檔名與頁碼（例如：報告書 P.9）。資料中查不到的數據或頁碼不可自行編造，請寫「會後確認後補充」。\n`
+}
+
+// Long enough for a full-day meeting with OpenAI and Gemini; self-hosted models usually take far less
+const TRANSCRIPT_CHARS = 200_000
+const SELF_HOSTED_TRANSCRIPT_CHARS = 20_000
+
+/** The whole transcript, or notes on every part of it when the model could not take it in one go. */
+async function fitTranscript(settings: AISettings, lines: string[]): Promise<string> {
+  const selfHosted = settings.provider !== 'gemini' && !isOfficialOpenAI(settings.openaiBaseUrl || 'https://api.openai.com/v1')
+  const limit = selfHosted ? SELF_HOSTED_TRANSCRIPT_CHARS : TRANSCRIPT_CHARS
+  const full = lines.join('\n')
+  if (full.length <= limit) return full
+
+  const parts: string[] = ['']
+  for (const line of lines) {
+    if (parts[parts.length - 1].length + line.length > limit * 0.8) parts.push('')
+    parts[parts.length - 1] += `${line}\n`
+  }
+  const notes: string[] = []
+  for (const [i, part] of parts.entries()) {
+    const raw = await callLLMText(
+      settings,
+      `以下是會議逐字稿的第 ${i + 1}／${parts.length} 部分。請依時間順序整理成重點，保留時間、發言人、數字、頁碼、法規名稱、決議與承諾事項，不要加入原文沒有的內容。請嚴格回傳 JSON：{"notes":"每行一項重點，行首保留時間"}\n\n${part}`
+    )
+    const { notes: text } = safeParseJson<{ notes?: string }>(raw)
+    if (!text) throw new Error(`第 ${i + 1} 部分逐字稿整理失敗，請再試一次`)
+    notes.push(text)
+  }
+  return `（逐字稿較長，以下為各部分的重點整理）\n${notes.join('\n')}`
 }
 
 function safeParseJson<T>(raw: string): T {
@@ -423,7 +458,7 @@ export async function transcribeLiveWindow(params: {
   const questionRule = wantQuestions
     ? `2. 若這段錄音出現新的委員／長官提問、要求或審查意見，逐條放入 newQuestions，並立即寫出可現場朗讀的 spokenReplyDraft。一般討論、閒聊與重複內容不要列入，沒有就回傳空陣列。沒有依據的數據不要自行編造，改寫為「會後確認後補充」。
 【已追蹤的提問（請勿重複）】
-${known || '（尚無）'}${buildReferencePrompt(meeting.referenceDocs)}`
+${known || '（尚無）'}${buildReferencePrompt(meeting.referenceDocs, `${before}\n${notes}`, LIVE_REFERENCE_CHARS)}`
     : ''
   const questionFormat = wantQuestions
     ? `,
@@ -765,7 +800,7 @@ ${context}
 2. 如果附近有「團隊旁白」線索（例如「這版已更新」「前陣子改過了」），請填入對應問題的 teamHint，並在 spokenReplyDraft 結合參考資料與旁白線索，寫出禮貌、精準、可直接於現場朗讀的口頭回覆。
 3. 下列提問已在追蹤清單中，請勿重複列入 questions：
 ${(params.existingQuestions || []).map((q) => `- ${q.questionText}`).join('\n') || '（尚無）'}
-${context}${buildReferencePrompt(referenceDocs)}
+${context}${buildReferencePrompt(referenceDocs, transcriptLines)}
 請嚴格回傳以下 JSON 格式（不要包含任何多餘說明文字）：
 {
   "executiveSummary": "200字內的會議重點摘要",
@@ -884,7 +919,7 @@ export async function extractQuestionsFromLiveTranscript(params: {
 【會議名稱】${meeting.title}
 【目前已追蹤的提問（請勿重複抽取相同問題）】
 ${existingSummary || '（尚無）'}
-${buildParticipantsPrompt(meeting.participants, meeting.expectedParticipantCount)}${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
+${buildParticipantsPrompt(meeting.participants, meeting.expectedParticipantCount)}${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs, meeting.transcript.map((t) => t.text).join('\n'))}
 【現場逐字稿】
 ${transcriptBlock}
 
@@ -1009,8 +1044,11 @@ export async function generateSpokenReplyForQuestion(params: {
     }
   }
 
+  // The discussion around this question, which may be long past when the reply is written
+  const after = meeting.transcript.findIndex((t) => t.timestampSec > question.timestampSec)
+  const at = after < 0 ? meeting.transcript.length : after
   const recentContext = meeting.transcript
-    .slice(-12)
+    .slice(Math.max(0, at - 12), at + 12)
     .map((t) => `[${formatTimecode(t.timestampSec)}] ${t.speaker}(${t.role}): ${t.text}`)
     .join('\n')
 
@@ -1026,8 +1064,8 @@ export async function generateSpokenReplyForQuestion(params: {
 【法規／標準】${question.regulationRef || '無'}
 【委員意見】${question.questionText}
 【團隊旁白線索】${question.teamHint || '無'}
-${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
-【近期會議對話脈絡】
+${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs, `${question.pageRef} ${question.questionText} ${question.regulationRef} ${question.teamHint}`)}
+【這項意見前後的會議對話】
 ${recentContext || '（無）'}
 
 請僅回傳 JSON：
@@ -1080,9 +1118,10 @@ export async function generateFullMeetingSummary(params: {
     }
   }
 
-  const transcriptBlock = meeting.transcript
-    .map((t) => `[${formatTimecode(t.timestampSec)}] ${t.speaker}(${t.role}): ${t.text}`)
-    .join('\n')
+  const transcriptBlock = await fitTranscript(
+    settings,
+    meeting.transcript.map((t) => `[${formatTimecode(t.timestampSec)}] ${t.speaker}(${t.role}): ${t.text}`)
+  )
 
   const questionsBlock = meeting.questions
     .map(
@@ -1095,12 +1134,12 @@ export async function generateFullMeetingSummary(params: {
 請務必將後續推動與修正事項依「立即辦理／短期／中期／長期」分類清楚。
 
 【會議名稱】${meeting.title}（${meeting.meetingType}，日期：${meeting.dateStr}）
-${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
+${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs, `${questionsBlock}\n${transcriptBlock}`)}
 【已彙整委員意見】
 ${questionsBlock || '（尚無）'}
 
 【會議逐字稿】
-${transcriptBlock.slice(0, 24000) || '（尚無）'}
+${transcriptBlock || '（尚無）'}
 
 請嚴格回傳 JSON：
 {
@@ -1207,6 +1246,11 @@ async function prepareReferencePartsForGemini(
   return { parts, uploadedFileNames }
 }
 
+/** Gemini gets the PDFs themselves in reviewer mode, so their digests would only repeat them. */
+function withoutAttached(docs: ReferenceDoc[], settings: AISettings): ReferenceDoc[] {
+  return settings.provider === 'gemini' ? docs.filter((d) => !d.sourceFileId) : docs
+}
+
 function cleanupGeminiFiles(apiKey: string, fileNames: string[]): void {
   for (const name of fileNames) {
     fetch(`https://generativelanguage.googleapis.com/v1beta/${name}`, {
@@ -1214,6 +1258,94 @@ function cleanupGeminiFiles(apiKey: string, fileNames: string[]): void {
       headers: { 'x-goog-api-key': apiKey },
     }).catch(() => {})
   }
+}
+
+const MAX_DIGEST_PASSES = 12
+
+/** Reads an uploaded PDF once and keeps its key facts per page, so every later reply can quote them. */
+export async function digestReferenceFile(params: {
+  file: ReferenceFileRecord
+  settings: AISettings
+  glossary: GlossaryTerm[]
+  onProgress?: AudioProgressCallback
+}): Promise<{ content: string; pages: number; incomplete: boolean }> {
+  const { file, settings, glossary, onProgress } = params
+  const apiKey = settings.geminiApiKey.trim()
+  if (settings.provider !== 'gemini' || !apiKey) {
+    throw new Error('擷取 PDF 重點需要 Gemini API Key，請先到「設定與詞庫」填入。')
+  }
+  const { parts, uploadedFileNames } = await prepareReferencePartsForGemini(apiKey, [file], onProgress)
+  const pages = new Map<number, string>()
+  let incomplete = true
+
+  try {
+    for (let pass = 0; pass < MAX_DIGEST_PASSES; pass += 1) {
+      const last = pages.size ? Math.max(...pages.keys()) : 0
+      onProgress?.(last ? `已讀到第 ${last} 頁，繼續...` : 'AI 正在逐頁擷取重點...', Math.min(90, 60 + pass * 5))
+      let batch: Array<{ page: number; label?: string; points: string }>
+      let truncated: boolean
+      try {
+        const res = await postGeminiGenerateContent(
+          apiKey,
+          settings.geminiModel || DEFAULT_GEMINI_MODEL,
+          {
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  ...parts,
+                  {
+                    text: `請逐頁擷取這份「${file.docKind}」的重點，供審查會議回覆時查找引用（繁體中文台灣用語）。
+- ${last ? `前 ${last} 頁已完成，請從 PDF 的第 ${last + 1} 頁開始，直到最後一頁。` : '從第 1 頁開始，直到最後一頁。'}
+- 每頁 200 字以內，優先保留章節標題、數字與單位、表格與圖的結論、法規名稱與年份、期程、經費、結論與承諾。
+- 只寫頁面上有的內容，看不清楚就寫「（無法辨識）」。空白頁略過。
+- page 是 PDF 的實際頁序（第一頁為 1）；label 是頁面上印的頁碼，沒有就填空字串。
+${buildGlossaryPrompt(glossary)}
+請嚴格回傳 JSON：{"pages":[{"page":1,"label":"","points":"重點"}]}`,
+                  },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+          },
+          '擷取 PDF 重點',
+          { onWait: (sec) => onProgress?.(`AI 伺服器忙碌，${sec} 秒後自動重試...`, 60) }
+        )
+        const data = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        }
+        const raw = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+        const parsed = parseModelJson<{ pages?: typeof batch }>(raw)
+        batch = parsed.value.pages || []
+        truncated = parsed.truncated
+      } catch (err) {
+        if (!pages.size) throw err
+        break
+      }
+
+      let added = 0
+      for (const item of batch) {
+        const page = Math.round(Number(item?.page))
+        const points = String(item?.points ?? '').replace(/\s+/g, ' ').trim()
+        if (!(page > last) || !points || pages.has(page)) continue
+        const label = String(item.label ?? '').trim()
+        const name = label && label !== String(page) ? `P.${label}（PDF 第 ${page} 頁）` : `P.${page}`
+        pages.set(page, `${name}：${points}`)
+        added += 1
+      }
+      if (!truncated) {
+        incomplete = false
+        break
+      }
+      if (!added) break
+    }
+  } finally {
+    cleanupGeminiFiles(apiKey, uploadedFileNames)
+  }
+
+  if (!pages.size) throw new Error('沒有從這份 PDF 讀到內容，請確認檔案未加密或損毀。')
+  const content = [...pages.entries()].sort((a, b) => a[0] - b[0]).map(([, text]) => text).join('\n')
+  return { content, pages: pages.size, incomplete }
 }
 
 export async function runPreMeetingPDFReview(params: {
@@ -1287,7 +1419,7 @@ export async function runPreMeetingPDFReview(params: {
 ${fileManifest || '（僅文字參考資料）'}
 【已建立的審查意見（請勿重複相同項目）】
 ${existingList || '（尚無）'}
-${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
+${buildGlossaryPrompt(glossary)}${buildReferencePrompt(withoutAttached(meeting.referenceDocs, settings), fileManifest)}
 
 請從以下 4 大專業雷達深度檢視書面資料，產出 5～8 條最具價值的審查疑問：
 1. 【數據矛盾】：前後頁數值、表格、評估表總分、交通量服務水準或經費加總是否互相打架。
@@ -1442,9 +1574,12 @@ export async function crossCheckLivePresentationForReviewer(params: {
     return { inquiries: out, usedLocalFallback: true }
   }
 
-  const transcriptBlock = meeting.transcript
-    .map((t) => `[${formatTimecode(t.timestampSec)} | sec=${t.timestampSec}] ${t.speaker}(${t.role}): ${t.text}`)
-    .join('\n')
+  const transcriptBlock = await fitTranscript(
+    settings,
+    meeting.transcript.map(
+      (t) => `[${formatTimecode(t.timestampSec)} | sec=${t.timestampSec}] ${t.speaker}(${t.role}): ${t.text}`
+    )
+  )
 
   const existingList = (meeting.reviewerInquiries || [])
     .map((ri) => `#${ri.orderNo} [${ri.category}] (${ri.pageRef}): ${ri.formalComment}`)
@@ -1457,9 +1592,9 @@ export async function crossCheckLivePresentationForReviewer(params: {
 【審查案件】${meeting.title}（${meeting.meetingType}）
 【已建立的審查意見（請勿重複提出相同疑點）】
 ${existingList || '（尚無）'}
-${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
+${buildGlossaryPrompt(glossary)}${buildReferencePrompt(withoutAttached(meeting.referenceDocs, settings), transcriptBlock)}
 【現場簡報逐字稿】
-${transcriptBlock.slice(0, 22000)}
+${transcriptBlock}
 
 請重點抓取以下 4 類高品質現場提問（3～6 條最犀利、最關鍵即可）：
 1. **言書不一致（數據矛盾）**：口頭講的數據、進度、結論，與書面 PDF／參考資料記載不同。
@@ -1585,7 +1720,7 @@ export async function polishReviewerInquiry(params: {
 【頁碼／章節】${inquiry.pageRef || '未指定'}
 【書面／口頭依據與疑點】${inquiry.evidenceGap || '無'}
 【委員原始筆記】${inquiry.questionDraft || inquiry.formalComment || '無'}
-${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs)}
+${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs, `${inquiry.pageRef} ${inquiry.evidenceGap} ${inquiry.questionDraft} ${inquiry.formalComment}`)}
 
 請僅回傳 JSON：
 {

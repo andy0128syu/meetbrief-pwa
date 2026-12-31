@@ -250,7 +250,8 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
               <li><strong>事前參考資料</strong>：於「紀錄與匯出」底部貼上簡報數據／法規版本或匯入 <code>.txt/.md</code> 檔，AI 生成回覆小抄與摘要時將優先引用。</li>
               <li><strong>AI 一鍵統整 ＆ 線上編輯</strong>：自動生成高階摘要、決議與短／中／長期待辦；8 欄「審查意見與辦理情形對照表」每格皆可直接點選編輯、增刪列並自動重編項次。</li>
               <li><strong>三種離線匯出</strong>：<strong>Word (.docx)</strong>（微軟正黑體標準框線對照表）、<strong>Excel (.xlsx)</strong>（對照表／摘要待辦／逐字稿 3 工作表）、<strong>Markdown (.md)</strong>。</li>
-              <li><strong>手機 ↔ 電腦轉移</strong>：至「設定與詞庫」匯出 <code>.json</code> 完整備份傳到另一裝置匯入即可同步所有文字紀錄與 43+ 筆專業詞庫。</li>
+              <li><strong>本機完整備份</strong>：至「設定與詞庫」下載 <code>.zip</code>，內含會議紀錄、錄音、PDF 與詞庫，可在另一裝置還原。檔案未加密，交付方式請依資安規定判斷。</li>
+              <li><strong>讓回覆引用 PDF</strong>：上傳報告書或簡報後按「擷取重點」，回覆小抄就會引用內容並標示頁碼。</li>
             </ul>
 
             <h3>

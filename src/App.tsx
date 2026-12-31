@@ -28,13 +28,13 @@ import {
   db,
   initializeDatabaseIfEmpty,
   loadAISettings,
-  migrateGlossaryTerm,
   saveAISettings,
 } from './db/database'
 import { useLiveRecorder } from './hooks/useLiveRecorder'
 import { usePWAInstall } from './hooks/usePWAInstall'
 import { type SpeakerMark, hasConfiguredAIKey, transcribeLiveWindow } from './services/aiService'
 import { type LiveJob, type LiveStatus, LiveTranscriber } from './services/liveTranscriber'
+import { restoreBackup } from './services/backupService'
 import { recoverInterruptedRecordings } from './services/recordingStore'
 import type {
   AISettings,
@@ -409,15 +409,16 @@ export default function App() {
     showToast(`已移除 ${demoIds.length} 筆範例會議`)
   }
 
-  const handleImportBackup = async (importedMeetings: Meeting[], importedGlossary: GlossaryTerm[]) => {
+  const handleRestoreBackup = async (file: File, onProgress: (message: string) => void) => {
     if (recorder.isRecording) throw new Error('錄音進行中，請先結束錄音再還原備份')
-    await db.meetings.bulkPut(importedMeetings)
-    await db.glossary.bulkPut(importedGlossary.map(migrateGlossaryTerm))
+    const result = await restoreBackup(file, onProgress)
     const allMeetings = await db.meetings.orderBy('updatedAt').reverse().toArray()
-    const allGlossary = await db.glossary.toArray()
     setMeetings(allMeetings)
-    setGlossary(allGlossary)
-    if (allMeetings[0]) setActiveMeetingId(allMeetings[0].id)
+    setGlossary(await db.glossary.toArray())
+    // The open meeting may have gained recordings or PDFs
+    setAudioSegments(await db.audioSegments.where('meetingId').equals(activeId).sortBy('createdAt'))
+    setReferenceFiles(await db.referenceFiles.where('meetingId').equals(activeId).sortBy('createdAt'))
+    return result
   }
 
   const handleResetDemos = async () => {
@@ -832,7 +833,9 @@ export default function App() {
               meetings={meetings}
               onSettingsChange={setSettings}
               onGlossaryChange={setGlossary}
-              onImportBackup={handleImportBackup}
+              activeMeeting={activeMeeting}
+              isRecording={recorder.isRecording}
+              onRestoreBackup={handleRestoreBackup}
               onResetDemos={handleResetDemos}
               onNotify={showToast}
             />
