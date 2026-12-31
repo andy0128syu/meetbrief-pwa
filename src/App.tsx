@@ -55,6 +55,16 @@ interface ActiveSpeaker {
   role: SpeakerRole
 }
 
+/** Terms entered for one meeting come first, where models with a keyword limit still see them. */
+function withMeetingTerms(glossary: GlossaryTerm[], terms: string[] | undefined): GlossaryTerm[] {
+  if (!terms?.length) return glossary
+  const known = new Set(glossary.map((g) => g.term))
+  const extra = terms
+    .filter((t) => !known.has(t))
+    .map((term) => ({ id: `meeting-${term}`, term, aliases: [], category: '本場常用詞' }))
+  return [...extra, ...glossary]
+}
+
 function createBlankMeeting(title = '新審查／工作會議', roleMode: AppRoleMode = 'team'): Meeting {
   const now = Date.now()
   return {
@@ -221,9 +231,15 @@ export default function App() {
     [activeId]
   )
 
+  const activeGlossary = useMemo(() => withMeetingTerms(glossary, activeMeeting?.terms), [glossary, activeMeeting?.terms])
+
   const [recordingId, setRecordingId] = useState<string | null>(null)
   const recordingMeeting = meetings.find((m) => m.id === recordingId)
   const recordingSpeaker = getSpeaker(recordingMeeting)
+  const recordingGlossary = useMemo(
+    () => withMeetingTerms(glossary, recordingMeeting?.terms),
+    [glossary, recordingMeeting?.terms]
+  )
 
   const liveAIReady = settings.liveAI && settings.provider === 'gemini' && Boolean(settings.geminiApiKey.trim())
   const [liveStatus, setLiveStatus] = useState<LiveStatus>({ busy: false, doneSec: null, queuedSec: 0, error: '' })
@@ -241,7 +257,7 @@ export default function App() {
       endSec: job.endSec,
       meeting,
       settings,
-      glossary,
+      glossary: recordingGlossary,
       speakerMarks: [...current, ...during],
     })
     updateMeetingById(job.meetingId, (prev) => applyLiveTranscript(prev, job, entries, questions))
@@ -270,7 +286,7 @@ export default function App() {
 
   // Lives at app level: switching tabs or meetings must never interrupt a recording
   const recorder = useLiveRecorder({
-    glossary,
+    glossary: recordingGlossary,
     speaker: recordingSpeaker.name,
     role: recordingSpeaker.role,
     onTranscriptCommit: (meetingId, entry) =>
@@ -314,6 +330,38 @@ export default function App() {
       startOffsetSec: activeMeeting.durationSec || 0,
       recordingNo: audioSegments.filter((seg) => seg.source === 'live-recording').length + 1,
     })
+  }
+
+  const handleLearnTerm = (wrong: string, right: string, automatic: boolean) => {
+    const known = glossary.find((g) => g.term === right)
+    const field = automatic ? 'aliases' : 'contextAliases'
+    const base: GlossaryTerm = known ?? {
+      id: generateId('g'),
+      term: right,
+      aliases: [],
+      category: '使用者修正',
+    }
+    const next: GlossaryTerm = { ...base, [field]: [...new Set([...(base[field] || []), wrong])] }
+    void db.glossary.put(next)
+    setGlossary((prev) => [next, ...prev.filter((g) => g.id !== next.id)])
+    showToast(automatic ? `已記住：以後「${wrong}」會自動改為「${right}」` : `已記住：AI 遇到「${wrong}」會依上下文判斷`)
+  }
+
+  const handleCreateNextReview = async () => {
+    if (!activeMeeting) return
+    const fresh: Meeting = {
+      ...createBlankMeeting(`${activeMeeting.projectCode} 後續審查`, activeMeeting.roleMode || 'team'),
+      projectCode: activeMeeting.projectCode,
+      meetingType: activeMeeting.meetingType,
+      location: activeMeeting.location,
+      participants: activeMeeting.participants?.map((p) => ({ ...p, id: generateId('p') })),
+      expectedParticipantCount: activeMeeting.expectedParticipantCount,
+      terms: activeMeeting.terms,
+    }
+    await db.meetings.put(fresh)
+    setMeetings((prev) => [fresh, ...prev])
+    setActiveMeetingId(fresh.id)
+    showToast('已建立同案件的下一次審查，並沿用名單與常用詞')
   }
 
   const handleSwitchRoleMode = (nextMode: AppRoleMode) => {
@@ -775,7 +823,7 @@ export default function App() {
               audioSegments={audioSegments}
               referenceFiles={referenceFiles}
               settings={settings}
-              glossary={glossary}
+              glossary={activeGlossary}
               onUpdateMeeting={handleUpdateActiveMeeting}
               recorder={recorder}
               speakerName={getSpeaker(activeMeeting).name}
@@ -785,6 +833,7 @@ export default function App() {
               liveAI={liveAIReady}
               liveStatus={liveStatus}
               onToggleLiveAI={handleToggleLiveAI}
+              onLearnTerm={handleLearnTerm}
               onNotify={showToast}
               onGoToImport={() => setActiveTab('import')}
               onGoToDocs={() => setActiveTab('minutes')}
@@ -797,7 +846,7 @@ export default function App() {
               meeting={activeMeeting}
               audioSegments={audioSegments}
               settings={settings}
-              glossary={glossary}
+              glossary={activeGlossary}
               onUpdateMeeting={handleUpdateActiveMeeting}
               onCreateMeetingWithAudio={handleCreateMeetingWithAudio}
               onSegmentAdded={handleSegmentAdded}
@@ -813,9 +862,15 @@ export default function App() {
           {activeTab === 'minutes' && (
             <MinutesExportView
               meeting={activeMeeting}
+              meetings={meetings}
+              audioSegments={audioSegments}
+              onUpdateMeetingById={updateMeetingById}
+              onOpenMeeting={setActiveMeetingId}
+              onCreateNextReview={() => void handleCreateNextReview()}
+              onLearnTerm={handleLearnTerm}
               referenceFiles={referenceFiles}
               settings={settings}
-              glossary={glossary}
+              glossary={activeGlossary}
               onUpdateMeeting={handleUpdateActiveMeeting}
               onReferenceFileAdded={(file) => setReferenceFiles((prev) => [...prev, file])}
               onReferenceFileDeleted={(id) =>
@@ -884,6 +939,8 @@ export default function App() {
         <ParticipantsModal
           meeting={activeMeeting}
           initialTab={participantsModalTab}
+          audioSegments={audioSegments}
+          settings={settings}
           onUpdateMeeting={handleUpdateActiveMeeting}
           onNotify={showToast}
           onClose={() => setParticipantsModalTab(null)}

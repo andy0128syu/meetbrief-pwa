@@ -2,7 +2,6 @@ import {
   CheckCircle2,
   Circle,
   Copy,
-  Download,
   FileAudio,
   FileSearch,
   Lightbulb,
@@ -33,7 +32,6 @@ import type {
   TranscriptEntry,
 } from '../types/meeting'
 import type { LiveStatus } from '../services/liveTranscriber'
-import { downloadRecording } from '../services/exportService'
 import type { LiveRecorder } from '../hooks/useLiveRecorder'
 import {
   crossCheckLivePresentationForReviewer,
@@ -43,6 +41,10 @@ import {
   runPreMeetingPDFReview,
 } from '../services/aiService'
 import { applyGlossaryCorrections, formatTimecode, generateId } from '../utils/format'
+import { useMeetingAudio } from '../hooks/useMeetingAudio'
+import { EvidenceQuote } from './EvidenceQuote'
+import { MeetingAudioBar } from './MeetingAudioBar'
+import { type LearnTerm, TranscriptText } from './TranscriptText'
 import { LevelMeter } from './RecordingBar'
 import { ReviewerInquiryBoard } from './ReviewerInquiryBoard'
 
@@ -61,6 +63,7 @@ interface LiveStudioViewProps {
   liveAI: boolean
   liveStatus: LiveStatus
   onToggleLiveAI: () => void
+  onLearnTerm: LearnTerm
   onNotify: (msg: string) => void
   onGoToImport: () => void
   onGoToDocs: () => void
@@ -90,6 +93,7 @@ export function LiveStudioView({
   liveAI,
   liveStatus,
   onToggleLiveAI,
+  onLearnTerm,
   onNotify,
   onGoToImport,
   onGoToDocs,
@@ -111,8 +115,8 @@ export function LiveStudioView({
   const [isExtracting, setIsExtracting] = useState(false)
   const [isPreReviewing, setIsPreReviewing] = useState(false)
   const [generatingReplyId, setGeneratingReplyId] = useState<string | null>(null)
-  const [activeAudioUrl, setActiveAudioUrl] = useState<string | null>(null)
-  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const audio = useMeetingAudio(audioSegments)
+  const activeAudioUrl = audio.url
   const transcriptEndRef = useRef<HTMLDivElement | null>(null)
 
   // Keyboard shortcuts 1-9 (when not focused inside an input/textarea/select) to switch speaker instantly
@@ -130,18 +134,6 @@ export function LiveStudioView({
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [participants, onSpeakerChange])
-
-  const latestSegment = audioSegments[audioSegments.length - 1]
-
-  useEffect(() => {
-    if (!latestSegment) {
-      setActiveAudioUrl(null)
-      return
-    }
-    const url = URL.createObjectURL(latestSegment.blob)
-    setActiveAudioUrl(url)
-    return () => URL.revokeObjectURL(url)
-  }, [latestSegment?.id])
 
   const isRecordingHere = recorder.recordingMeetingId === meeting.id
   const isRecordingElsewhere = recorder.isRecording && !isRecordingHere
@@ -273,6 +265,7 @@ export function LiveStudioView({
       owner: '',
       status: 'pending',
       createdAt: Date.now(),
+      sourceQuote: entry.text,
     }
     onUpdateMeeting((prev) => ({
       ...prev,
@@ -488,9 +481,7 @@ export function LiveStudioView({
   }
 
   const jumpAudioTo = (sec: number) => {
-    if (!audioRef.current) return
-    audioRef.current.currentTime = Math.max(0, sec - (latestSegment?.offsetSec || 0))
-    audioRef.current.play().catch(() => {})
+    if (activeAudioUrl && !audio.jumpTo(sec)) onNotify('這個時間點沒有對應的錄音檔')
   }
 
   return (
@@ -686,35 +677,7 @@ export function LiveStudioView({
       )}
 
       {/* Optional compact audio player when meeting has recorded/imported audio */}
-      {activeAudioUrl && latestSegment && (
-        <div
-          style={{
-            padding: '8px 18px',
-            background: 'var(--bg-subtle)',
-            borderBottom: '1px solid var(--border-subtle)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 12,
-            flexWrap: 'wrap',
-          }}
-        >
-          <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
-            音訊回放：{latestSegment.fileName}
-          </span>
-          <audio ref={audioRef} controls src={activeAudioUrl} style={{ height: 32, flex: 1, minWidth: 220 }} />
-          {latestSegment.source !== 'live-chunk' && (
-            <button
-              id="btn-download-recording"
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => downloadRecording(meeting, latestSegment)}
-            >
-              <Download size={14} />
-              下載錄音
-            </button>
-          )}
-        </div>
-      )}
+      <MeetingAudioBar audio={audio} meeting={meeting} />
 
       {/* Mobile Pane Switcher */}
       <div className="live-mobile-toggle">
@@ -842,7 +805,13 @@ export function LiveStudioView({
                       </button>
                     </div>
                   </div>
-                  <p className="transcript-text">{entry.text}</p>
+                  <TranscriptText
+                    entry={entry}
+                    meeting={meeting}
+                    onUpdateMeeting={onUpdateMeeting}
+                    onLearnTerm={onLearnTerm}
+                    onNotify={onNotify}
+                  />
                 </article>
               ))
             )}
@@ -1017,6 +986,13 @@ export function LiveStudioView({
                           value={q.questionText}
                           placeholder="輸入委員或長官的提問／審查意見..."
                           onChange={(e) => updateQuestion(q.id, { questionText: e.target.value })}
+                        />
+
+                        <EvidenceQuote
+                          transcript={meeting.transcript}
+                          quote={q.sourceQuote}
+                          nearSec={q.timestampSec}
+                          onPlay={jumpAudioTo}
                         />
 
                         {q.teamHint && (

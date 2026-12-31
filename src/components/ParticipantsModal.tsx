@@ -2,8 +2,10 @@ import {
   ArrowRight,
   BookmarkPlus,
   Check,
+  Loader2,
   Plus,
   RefreshCw,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -15,16 +17,22 @@ import {
   loadParticipantPresets,
   saveParticipantPresets,
 } from '../db/database'
+import { hasConfiguredAIKey, suggestSpeakerMerges } from '../services/aiService'
 import type {
+  AISettings,
+  AudioSegmentRecord,
   Meeting,
   Participant,
   ParticipantPreset,
   SpeakerRole,
 } from '../types/meeting'
 import { generateId } from '../utils/format'
+import { type SpeakerMerge, renameSpeakers, speakerSnapshot } from '../utils/speakers'
 
 interface ParticipantsModalProps {
   meeting: Meeting
+  audioSegments: AudioSegmentRecord[]
+  settings: AISettings
   initialTab?: 'roster' | 'rename'
   onUpdateMeeting: (updater: (prev: Meeting) => Meeting) => void
   onNotify: (msg: string) => void
@@ -42,6 +50,8 @@ const ROLES: SpeakerRole[] = [
 
 export function ParticipantsModal({
   meeting,
+  audioSegments,
+  settings,
   initialTab = 'roster',
   onUpdateMeeting,
   onNotify,
@@ -50,6 +60,7 @@ export function ParticipantsModal({
   const [tab, setTab] = useState<'roster' | 'rename'>(initialTab)
   const [presets, setPresets] = useState<ParticipantPreset[]>(() => loadParticipantPresets())
   const [presetNameInput, setPresetNameInput] = useState('')
+  const [termsDraft, setTermsDraft] = useState<string | null>(null)
   const [bulkInput, setBulkInput] = useState('')
 
   // Rename state keyed by original speaker name
@@ -92,6 +103,52 @@ export function ParticipantsModal({
     }
     return Array.from(map.values())
   }, [meeting.transcript, meeting.questions])
+
+  const [mergeStage, setMergeStage] = useState<string | null>(null)
+  const [mergeResult, setMergeResult] = useState<{ merges: SpeakerMerge[]; usedVoice: boolean } | null>(null)
+  const [mergeError, setMergeError] = useState('')
+  const [skipped, setSkipped] = useState<Set<string>>(new Set())
+  const [undoMerge, setUndoMerge] = useState<{ restore: (current: Meeting) => Meeting } | null>(null)
+
+  const handleSuggestMerges = async () => {
+    setMergeError('')
+    setMergeResult(null)
+    setSkipped(new Set())
+    setMergeStage('準備中...')
+    try {
+      setMergeResult(await suggestSpeakerMerges({ meeting, audioSegments, settings, onProgress: setMergeStage }))
+    } catch (err) {
+      setMergeError(err instanceof Error ? err.message : '比對失敗')
+    } finally {
+      setMergeStage(null)
+    }
+  }
+
+  const handleApplyMerges = () => {
+    const names = new Map<string, string>()
+    for (const m of mergeResult?.merges ?? []) {
+      if (!skipped.has(m.to)) for (const from of m.from) names.set(from, m.to)
+    }
+    if (!names.size) return
+    setUndoMerge({ restore: speakerSnapshot(meeting) })
+    onUpdateMeeting((prev) => {
+      const roles = new Map<string, SpeakerRole>()
+      for (const to of new Set(names.values())) {
+        const role = prev.participants?.find((p) => p.name === to)?.role ?? prev.transcript.find((t) => t.speaker === to)?.role
+        if (role) roles.set(to, role)
+      }
+      return renameSpeakers(prev, names, roles)
+    })
+    setMergeResult(null)
+    onNotify(`已合併 ${names.size} 個重複的發言人名稱`)
+  }
+
+  const setTerms = (text: string) =>
+    onUpdateMeeting((prev) => ({
+      ...prev,
+      terms: text.split(/[,，、\n]+/).map((t) => t.trim()).filter(Boolean),
+      updatedAt: Date.now(),
+    }))
 
   const commitParticipants = (nextList: Participant[], nextExpected?: number) => {
     onUpdateMeeting((prev) => ({
@@ -152,7 +209,16 @@ export function ParticipantsModal({
 
   const handleApplyPreset = (preset: ParticipantPreset) => {
     const cloned = preset.participants.map((p) => ({ ...p, id: generateId('p') }))
-    commitParticipants(cloned, preset.expectedCount)
+    onUpdateMeeting((prev) => ({
+      ...prev,
+      participants: cloned,
+      expectedParticipantCount: preset.expectedCount,
+      ...(preset.terms?.length ? { terms: [...new Set([...(prev.terms || []), ...preset.terms])] } : {}),
+      location: prev.location || preset.location || '',
+      meetingType: preset.meetingType ?? prev.meetingType,
+      updatedAt: Date.now(),
+    }))
+    setTermsDraft(null)
     onNotify(`已套用名單範本「${preset.name}」`)
   }
 
@@ -163,6 +229,9 @@ export function ParticipantsModal({
       name,
       expectedCount,
       participants: participants.map((p) => ({ ...p })),
+      terms: meeting.terms,
+      location: meeting.location,
+      meetingType: meeting.meetingType,
     }
     const updated = [newPreset, ...presets]
     setPresets(updated)
@@ -395,6 +464,20 @@ export function ParticipantsModal({
               ))}
             </div>
 
+            <div className="field">
+              <label htmlFor="meeting-terms">本場／機關常用詞（以頓號或逗號分隔，會一起存入範本）</label>
+              <input
+                id="meeting-terms"
+                value={termsDraft ?? (meeting.terms || []).join('、')}
+                onChange={(e) => setTermsDraft(e.target.value)}
+                onBlur={() => {
+                  if (termsDraft !== null) setTerms(termsDraft)
+                  setTermsDraft(null)
+                }}
+                placeholder="例：機關簡稱、計畫名稱、路名、委員常用術語"
+              />
+            </div>
+
             {/* Presets Section */}
             <div
               style={{
@@ -406,7 +489,7 @@ export function ParticipantsModal({
               }}
             >
               <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink-secondary)' }}>
-                常用會議名單範本（一鍵套用，或將目前名單存為新範本）
+                機關／會議範本（一鍵套用名單、常用詞、地點與會議類型）
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 {presets.map((pr) => (
@@ -456,7 +539,7 @@ export function ParticipantsModal({
                   style={{ flex: 1, minWidth: 200 }}
                   value={presetNameInput}
                   onChange={(e) => setPresetNameInput(e.target.value)}
-                  placeholder="輸入範本名稱（例：期末審查常用名單）..."
+                  placeholder="輸入範本名稱（例：某局處期末審查）..."
                 />
                 <button type="button" className="btn btn-secondary btn-sm" onClick={handleSavePreset}>
                   <BookmarkPlus size={14} />
@@ -473,6 +556,74 @@ export function ParticipantsModal({
                 當 AI 音訊轉譯先暫時標記為「審查委員 A／1」時，聽完幾秒原音確認是哪位委員後，在此輸入真實姓名，即可<strong>一次將整場會議的逐字稿與審查意見對照表同步更名</strong>！
               </div>
             </div>
+
+            {detectedSpeakers.length > 1 && (
+              <div className="correction-box" style={{ alignItems: 'flex-start' }}>
+                <div style={{ flex: 1, minWidth: 220 }}>
+                  <strong>AI 找出同一人的不同名稱</strong>
+                  <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                    使用 Gemini 時會傳送每位發言人約 16 秒的聲音片段來比對。結果由你確認後才會合併。
+                  </div>
+                </div>
+                <button
+                  id="btn-suggest-merge"
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={mergeStage !== null || !hasConfiguredAIKey(settings)}
+                  onClick={() => void handleSuggestMerges()}
+                >
+                  {mergeStage !== null ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+                  {mergeStage ?? '開始比對'}
+                </button>
+                {undoMerge && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      onUpdateMeeting(undoMerge.restore)
+                      setUndoMerge(null)
+                      onNotify('已復原合併前的發言人名稱')
+                    }}
+                  >
+                    復原上次合併
+                  </button>
+                )}
+              </div>
+            )}
+            {mergeError && <div className="notice-banner error">{mergeError}</div>}
+            {mergeResult && !mergeResult.merges.length && (
+              <div className="notice-banner success">沒有找到需要合併的名稱。</div>
+            )}
+            {mergeResult && mergeResult.merges.length > 0 && (
+              <div id="merge-suggestions">
+                {!mergeResult.usedVoice && (
+                  <div className="notice-banner warning">這次沒有可用的錄音，只依文字推測，請特別留意。</div>
+                )}
+                {mergeResult.merges.map((m) => (
+                  <label key={m.to} className="check-row" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={!skipped.has(m.to)}
+                      onChange={(e) =>
+                        setSkipped((prev) => {
+                          const next = new Set(prev)
+                          if (e.target.checked) next.delete(m.to)
+                          else next.add(m.to)
+                          return next
+                        })
+                      }
+                    />
+                    <span style={{ flex: 1, fontSize: 13.5 }}>
+                      {m.from.join('、')} → <strong>{m.to}</strong>
+                      <span style={{ display: 'block', fontSize: 12.5, color: 'var(--ink-muted)' }}>{m.reason}</span>
+                    </span>
+                  </label>
+                ))}
+                <button type="button" id="btn-apply-merge" className="btn btn-primary btn-sm" onClick={handleApplyMerges}>
+                  合併勾選的名稱
+                </button>
+              </div>
+            )}
 
             {detectedSpeakers.length === 0 ? (
               <div className="empty-state">

@@ -251,6 +251,9 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
               <li><strong>AI 一鍵統整 ＆ 線上編輯</strong>：自動生成高階摘要、決議與短／中／長期待辦；8 欄「審查意見與辦理情形對照表」每格皆可直接點選編輯、增刪列並自動重編項次。</li>
               <li><strong>三種離線匯出</strong>：<strong>Word (.docx)</strong>（微軟正黑體標準框線對照表）、<strong>Excel (.xlsx)</strong>（對照表／摘要待辦／逐字稿 3 工作表）、<strong>Markdown (.md)</strong>。</li>
               <li><strong>本機完整備份</strong>：至「設定與詞庫」下載 <code>.zip</code>，內含會議紀錄、錄音、PDF 與詞庫，可在另一裝置還原。檔案未加密，交付方式請依資安規定判斷。</li>
+              <li><strong>原話與複查</strong>：意見與決議附原話，點時間可播放錄音；「需要複查」會列出查無依據的數字、頁碼與聽不清楚的句子。</li>
+              <li><strong>修正會被記住</strong>：按鉛筆修改逐字稿後，可把正確用詞加入詞庫。</li>
+              <li><strong>案件追蹤</strong>：計畫編號相同的會議會串在一起，列出未結案意見並可匯出全案對照表。</li>
               <li><strong>讓回覆引用 PDF</strong>：上傳報告書或簡報後按「擷取重點」，回覆小抄就會引用內容並標示頁碼。</li>
             </ul>
 

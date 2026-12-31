@@ -16,6 +16,7 @@ import { useRef, useState } from 'react'
 import type {
   AISettings,
   ActionItem,
+  AudioSegmentRecord,
   CommitteeQuestion,
   GlossaryTerm,
   Meeting,
@@ -37,10 +38,22 @@ import {
   exportReviewerOpinionsToWord,
 } from '../services/exportService'
 import { generateId } from '../utils/format'
+import { useMeetingAudio } from '../hooks/useMeetingAudio'
+import { CasePanel } from './CasePanel'
+import { CheckListPanel } from './CheckListPanel'
+import { EvidenceQuote } from './EvidenceQuote'
+import { MeetingAudioBar } from './MeetingAudioBar'
 import { ReferenceFilesPanel } from './ReferenceFilesPanel'
+import type { LearnTerm } from './TranscriptText'
 
 interface MinutesExportViewProps {
   meeting: Meeting
+  meetings: Meeting[]
+  audioSegments: AudioSegmentRecord[]
+  onUpdateMeetingById: (id: string, updater: (prev: Meeting) => Meeting) => void
+  onOpenMeeting: (id: string) => void
+  onCreateNextReview: () => void
+  onLearnTerm: LearnTerm
   referenceFiles: ReferenceFileRecord[]
   settings: AISettings
   glossary: GlossaryTerm[]
@@ -65,6 +78,12 @@ const REVIEW_SEVERITIES: ReviewSeverity[] = ['高', '中', '低']
 
 export function MinutesExportView({
   meeting,
+  meetings,
+  audioSegments,
+  onUpdateMeetingById,
+  onOpenMeeting,
+  onCreateNextReview,
+  onLearnTerm,
   referenceFiles,
   settings,
   glossary,
@@ -76,6 +95,10 @@ export function MinutesExportView({
 }: MinutesExportViewProps) {
   const isReviewerMode = meeting.roleMode === 'reviewer'
   const inquiries = meeting.reviewerInquiries || []
+  const audio = useMeetingAudio(audioSegments)
+  const playAt = (sec: number) => {
+    if (!audio.jumpTo(sec)) onNotify('這個時間點沒有對應的錄音檔')
+  }
 
   const [isSummarizing, setIsSummarizing] = useState(false)
   const [isExportingWord, setIsExportingWord] = useState(false)
@@ -257,6 +280,7 @@ export function MinutesExportView({
 
   return (
     <div className="scroll-page">
+      <MeetingAudioBar audio={audio} meeting={meeting} />
       <div className="page-container">
         {/* In Reviewer Mode, put PDF Upload & Pre-Meeting AI Review right at the top */}
         {isReviewerMode && (
@@ -358,7 +382,13 @@ export function MinutesExportView({
                   onUpdateMeeting((prev) => ({ ...prev, projectCode: e.target.value, updatedAt: Date.now() }))
                 }
                 placeholder="例：A-01 / 星河路人行環境改善"
+                list="known-cases"
               />
+              <datalist id="known-cases">
+                {[...new Set(meetings.map((m) => m.projectCode.trim()).filter(Boolean))].map((code) => (
+                  <option key={code} value={code} />
+                ))}
+              </datalist>
             </div>
             <div className="field">
               <label htmlFor="meta-type">會議類型</label>
@@ -404,6 +434,18 @@ export function MinutesExportView({
             </div>
           </div>
         </section>
+
+        <CasePanel
+          meeting={meeting}
+          meetings={meetings}
+          settings={settings}
+          glossary={glossary}
+          onPlay={playAt}
+          onUpdateMeetingById={onUpdateMeetingById}
+          onOpenMeeting={onOpenMeeting}
+          onCreateNext={onCreateNextReview}
+          onNotify={onNotify}
+        />
 
         {/* Official Reviewer Opinion Sheet OR Team Committee Response Table */}
         {isReviewerMode ? (
@@ -689,6 +731,15 @@ export function MinutesExportView({
           </section>
         )}
 
+        <CheckListPanel
+          key={meeting.id}
+          meeting={meeting}
+          onPlay={playAt}
+          onUpdateMeeting={onUpdateMeeting}
+          onLearnTerm={onLearnTerm}
+          onNotify={onNotify}
+        />
+
         {/* Executive Summary & Short/Mid/Long Term Action Plan */}
         <section className="surface-card">
           <div className="card-header">
@@ -721,6 +772,11 @@ export function MinutesExportView({
                 {meeting.summary.keyDecisions.map((d, idx) => (
                   <li key={idx} style={{ fontSize: 14 }}>
                     {d}
+                    <EvidenceQuote
+                      transcript={meeting.transcript}
+                      quote={meeting.summary.decisionQuotes?.[d]}
+                      onPlay={playAt}
+                    />
                   </li>
                 ))}
               </ul>

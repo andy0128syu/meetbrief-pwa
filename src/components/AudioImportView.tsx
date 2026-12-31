@@ -65,6 +65,7 @@ export function AudioImportView({
   const [progressStage, setProgressStage] = useState('')
   const [progressPercent, setProgressPercent] = useState(0)
   const [lastError, setLastError] = useState<string | null>(null)
+  const [suggestMerge, setSuggestMerge] = useState(false)
   const [mergedCount, setMergedCount] = useState<number | null>(null)
 
   const participants =
@@ -182,7 +183,10 @@ export function AudioImportView({
                 }
               : {}),
             ...(summaryPatch.keyDecisions?.length
-              ? { keyDecisions: [...prev.summary.keyDecisions, ...summaryPatch.keyDecisions] }
+              ? {
+                  keyDecisions: [...prev.summary.keyDecisions, ...summaryPatch.keyDecisions],
+                  decisionQuotes: { ...prev.summary.decisionQuotes, ...summaryPatch.decisionQuotes },
+                }
               : {}),
             ...(summaryPatch.policyHighlights?.length
               ? {
@@ -206,6 +210,7 @@ export function AudioImportView({
         `轉譯完成！已新增 ${transcriptCount} 段逐字稿與 ${questions.length} 項委員審查意見。`
       )
       if (warnings.length > 0) setLastError(warnings.join('\n'))
+      setSuggestMerge(seg.durationSec > 5 * 60)
     } catch (err) {
       const msg = `音檔轉譯失敗：${err instanceof Error ? err.message : '未知錯誤'}`
       setLastError(msg)
@@ -353,6 +358,22 @@ export function AudioImportView({
               <div className="progress-fill" style={{ width: `${progressPercent}%` }} />
             </div>
           </section>
+        )}
+
+        {suggestMerge && (
+          <div className="notice-banner info" style={{ alignItems: 'center' }}>
+            <span style={{ flex: 1 }}>長錄音是分段轉譯的，同一個人可能出現不同名稱。</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                setSuggestMerge(false)
+                onOpenParticipants('rename')
+              }}
+            >
+              檢查並統一發言人
+            </button>
+          </div>
         )}
 
         {lastError && (

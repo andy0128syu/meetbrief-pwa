@@ -47,6 +47,21 @@ export interface CommitteeQuestion {
   owner: string
   status: QuestionStatus
   createdAt: number
+  /** Words from the transcript this rests on, as given by the AI; undefined for items written by hand. */
+  sourceQuote?: string
+  /** Settled for the whole case, unlike status, which is about this one meeting. */
+  closed?: boolean
+  followUps?: CaseFollowUp[]
+}
+
+export type FollowUpResult = '已回應' | '部分回應' | '未提及'
+
+/** How a later meeting of the same case dealt with an opinion. */
+export interface CaseFollowUp {
+  meetingId: string
+  result: FollowUpResult
+  quote: string
+  note: string
 }
 
 export interface ActionItem {
@@ -61,6 +76,8 @@ export interface ActionItem {
 export interface MeetingSummary {
   executiveSummary: string
   keyDecisions: string[]
+  /** Decision text → the words it rests on. */
+  decisionQuotes?: Record<string, string>
   policyHighlights: string[]
   actionItems: ActionItem[]
   updatedAt: number
@@ -95,6 +112,8 @@ export interface ReviewerInquiry {
   presenterReply: string
   status: ReviewerInquiryStatus
   createdAt: number
+  closed?: boolean
+  followUps?: CaseFollowUp[]
 }
 
 export type ReferenceDocKind = '報告書' | '簡報' | '法規／附錄' | '其他資料'
@@ -131,6 +150,10 @@ export interface ParticipantPreset {
   name: string
   expectedCount: number
   participants: Participant[]
+  /** Vocabulary, place and type usual for this agency. */
+  terms?: string[]
+  location?: string
+  meetingType?: MeetingType
 }
 
 export interface Meeting {
@@ -147,6 +170,10 @@ export interface Meeting {
   roleMode?: AppRoleMode
   expectedParticipantCount?: number
   participants?: Participant[]
+  /** Vocabulary for this meeting or agency, on top of the shared glossary. */
+  terms?: string[]
+  /** Items of the check list a person has verified. */
+  checkedKeys?: string[]
   transcript: TranscriptEntry[]
   questions: CommitteeQuestion[]
   reviewerInquiries?: ReviewerInquiry[]

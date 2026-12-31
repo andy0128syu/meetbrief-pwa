@@ -1,6 +1,9 @@
 import type {
   AISettings,
   ActionItem,
+  AudioSegmentRecord,
+  CaseFollowUp,
+  FollowUpResult,
   CommitteeQuestion,
   GlossaryTerm,
   Meeting,
@@ -17,7 +20,9 @@ import type {
 } from '../types/meeting'
 import { AIServiceError, DEFAULT_GEMINI_MODEL, type GeminiRequestOptions, postGeminiGenerateContent } from './geminiClient'
 import { isOfficialOpenAI, transcribeWithOpenAI } from './openaiTranscription'
-import { splitAudio } from '../utils/audioSplit'
+import { extractClips, splitAudio } from '../utils/audioSplit'
+import type { CaseItem } from '../utils/cases'
+import { type SpeakerMerge } from '../utils/speakers'
 import { parseModelJson } from '../utils/json'
 import { selectReferenceText } from '../utils/referenceSelect'
 import { applyGlossaryCorrections, formatTimecode, generateId, resolveAudioMimeType } from '../utils/format'
@@ -322,6 +327,18 @@ interface RawTranscriptEntry {
   text: string
 }
 
+type RawDecision = string | { text?: string; sourceQuote?: string }
+
+function splitDecisions(raw: RawDecision[] = []): Pick<MeetingSummary, 'keyDecisions' | 'decisionQuotes'> {
+  const decisions = raw
+    .map((d) => (typeof d === 'string' ? { text: d, quote: '' } : { text: d?.text ?? '', quote: d?.sourceQuote ?? '' }))
+    .filter((d) => d.text.trim())
+  return {
+    keyDecisions: decisions.map((d) => d.text),
+    decisionQuotes: Object.fromEntries(decisions.map((d) => [d.text, d.quote])),
+  }
+}
+
 interface AudioAnalysisPayload {
   questions?: Array<{
     timestampSec: number
@@ -330,12 +347,13 @@ interface AudioAnalysisPayload {
     pageRef: string
     regulationRef: string
     questionText: string
+    sourceQuote?: string
     teamHint: string
     spokenReplyDraft: string
     formalResponse: string
   }>
   executiveSummary?: string
-  keyDecisions?: string[]
+  keyDecisions?: RawDecision[]
   policyHighlights?: string[]
   actionItems?: Array<{
     horizon: '短期' | '中期' | '長期' | '立即辦理'
@@ -463,7 +481,7 @@ ${known || '（尚無）'}${buildReferencePrompt(meeting.referenceDocs, `${befor
   const questionFormat = wantQuestions
     ? `,
   "newQuestions": [
-    { "timestampSec": 0, "speaker": "發言人", "category": "數據核對|法規更新|章節缺漏|評分修正|經費期程|政策方向|現場協調|一般意見", "pageRef": "", "regulationRef": "", "questionText": "具體意見或提問", "teamHint": "", "spokenReplyDraft": "2-4 句口頭回覆", "formalResponse": "以『遵照辦理。』或『敬悉。』開頭" }
+    { "timestampSec": 0, "speaker": "發言人", "category": "數據核對|法規更新|章節缺漏|評分修正|經費期程|政策方向|現場協調|一般意見", "pageRef": "", "regulationRef": "", "questionText": "具體意見或提問", "sourceQuote": "上面 transcript 中的原話，一字不改抄錄 10～40 字", "teamHint": "", "spokenReplyDraft": "2-4 句口頭回覆", "formalResponse": "以『遵照辦理。』或『敬悉。』開頭" }
   ]`
     : ''
 
@@ -804,7 +822,7 @@ ${context}${buildReferencePrompt(referenceDocs, transcriptLines)}
 請嚴格回傳以下 JSON 格式（不要包含任何多餘說明文字）：
 {
   "executiveSummary": "200字內的會議重點摘要",
-  "keyDecisions": ["決議事項1", "決議事項2"],
+  "keyDecisions": [{ "text": "決議事項", "sourceQuote": "逐字稿中的原話，一字不改抄錄 10～40 字，找不到就填空字串" }],
   "policyHighlights": ["政策方向或跨單位協調重點"],
   "actionItems": [
     { "horizon": "立即辦理|短期|中期|長期", "task": "具體待辦工作", "owner": "負責組別", "dueDate": "建議期程" }
@@ -817,6 +835,7 @@ ${context}${buildReferencePrompt(referenceDocs, transcriptLines)}
       "pageRef": "對應頁碼或章節（無則空字串）",
       "regulationRef": "法規名稱與年份（無則空字串）",
       "questionText": "精準具體的委員審查意見或提問",
+      "sourceQuote": "逐字稿中的原話，一字不改抄錄 10～40 字，找不到就填空字串",
       "teamHint": "團隊旁白線索（無則空字串）",
       "spokenReplyDraft": "適合現場口頭回覆的完整說帖（禮貌、有條理、2-4 句）",
       "formalResponse": "適合填入公部門審查意見回覆對照表的正式辦理情形（以『遵照辦理。...』或『敬悉。...』開頭）"
@@ -858,11 +877,12 @@ function mapAnalysisToRecords(
     owner: '',
     status: 'pending',
     createdAt: now + idx,
+    sourceQuote: q.sourceQuote || '',
   }))
 
   const summaryPatch: Partial<MeetingSummary> = {}
   if (parsed.executiveSummary) summaryPatch.executiveSummary = parsed.executiveSummary
-  if (parsed.keyDecisions?.length) summaryPatch.keyDecisions = parsed.keyDecisions
+  if (parsed.keyDecisions?.length) Object.assign(summaryPatch, splitDecisions(parsed.keyDecisions))
   if (parsed.policyHighlights?.length) summaryPatch.policyHighlights = parsed.policyHighlights
   if (parsed.actionItems?.length) {
     summaryPatch.actionItems = parsed.actionItems.map((a) => ({
@@ -936,6 +956,7 @@ ${transcriptBlock}
       "pageRef": "頁碼或章節",
       "regulationRef": "法規名稱與年份",
       "questionText": "清楚條列的委員意見",
+      "sourceQuote": "逐字稿中的原話，一字不改抄錄 10～40 字，找不到就填空字串",
       "teamHint": "團隊旁白線索（若無留空）",
       "spokenReplyDraft": "現場可直接朗讀的口頭回覆要點",
       "formalResponse": "公部門審查意見回覆對照表文字"
@@ -967,6 +988,7 @@ ${transcriptBlock}
     owner: '',
     status: 'pending',
     createdAt: now + idx,
+    sourceQuote: q.sourceQuote || '',
   }))
 
   return {
@@ -1144,7 +1166,7 @@ ${transcriptBlock || '（尚無）'}
 請嚴格回傳 JSON：
 {
   "executiveSummary": "150-250字精煉高階會議摘要",
-  "keyDecisions": ["重要決議與共識1", "重要決議與共識2"],
+  "keyDecisions": [{ "text": "重要決議與共識", "sourceQuote": "逐字稿中的原話，一字不改抄錄 10～40 字，找不到就填空字串" }],
   "policyHighlights": ["政策方向、法令依據或中央地方協調重點"],
   "actionItems": [
     { "horizon": "立即辦理|短期|中期|長期", "task": "具體可執行工作項目", "owner": "負責組別/角色", "dueDate": "建議完成期程" }
@@ -1154,7 +1176,7 @@ ${transcriptBlock || '（尚無）'}
   const raw = await callLLMText(settings, prompt, true)
   const parsed = safeParseJson<{
     executiveSummary?: string
-    keyDecisions?: string[]
+    keyDecisions?: RawDecision[]
     policyHighlights?: string[]
     actionItems?: Array<{
       horizon?: '短期' | '中期' | '長期' | '立即辦理'
@@ -1167,7 +1189,7 @@ ${transcriptBlock || '（尚無）'}
   return {
     summary: {
       executiveSummary: parsed.executiveSummary || '',
-      keyDecisions: parsed.keyDecisions || [],
+      ...splitDecisions(parsed.keyDecisions),
       policyHighlights: parsed.policyHighlights || [],
       actionItems: (parsed.actionItems || []).map((a) => ({
         id: generateId('act'),
@@ -1737,3 +1759,151 @@ ${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs, `$
   }
 }
 
+const CASE_BATCH = 30
+
+/** Checks whether this meeting dealt with opinions left open by earlier reviews. Suggests only; closes nothing. */
+export async function compareCaseItems(params: {
+  items: CaseItem[]
+  meeting: Meeting
+  settings: AISettings
+  glossary: GlossaryTerm[]
+}): Promise<Map<string, Omit<CaseFollowUp, 'meetingId'>>> {
+  const { items, meeting, settings, glossary } = params
+  const transcript = await fitTranscript(
+    settings,
+    meeting.transcript.map((t) => `[${formatTimecode(t.timestampSec)}] ${t.speaker}(${t.role}): ${t.text}`)
+  )
+  const valid: FollowUpResult[] = ['已回應', '部分回應', '未提及']
+  const results = new Map<string, Omit<CaseFollowUp, 'meetingId'>>()
+
+  for (let at = 0; at < items.length; at += CASE_BATCH) {
+    const batch = items.slice(at, at + CASE_BATCH)
+    const list = batch
+      .map((i, n) => `${n + 1}. 【${i.dateStr} ${i.speaker}】意見：${i.opinion}\n   上次回應：${i.response || '（未記錄）'}`)
+      .join('\n')
+    const raw = await callLLMText(
+      settings,
+      `你是台灣公部門審查案件的追蹤秘書。以下是同一案件「先前審查尚未結案的意見」，請逐項檢查本次會議「${meeting.title}」是否已經處理。
+判斷標準：
+- 已回應：本次會議或書面資料明確說明如何修正或回覆，而且涵蓋意見的全部要求。
+- 部分回應：有提到，但只處理一部分、只承諾會後補充，或委員仍有疑義。
+- 未提及：找不到相關內容。不確定時一律選「未提及」或「部分回應」，不可推測為已回應。
+${buildGlossaryPrompt(glossary)}${buildReferencePrompt(meeting.referenceDocs, list)}
+【先前審查意見】
+${list}
+
+【本次會議逐字稿】
+${transcript}
+
+每一項都要回覆。請嚴格回傳 JSON：
+{"results":[{"no":1,"result":"已回應|部分回應|未提及","quote":"本次逐字稿中的原話，一字不改抄錄 10～40 字，沒有就填空字串","note":"一句話說明本次如何處理；依據書面資料時註明檔名與頁碼"}]}`
+    )
+    const { value } = parseModelJson<{ results?: Array<{ no?: number; result?: string; quote?: string; note?: string }> }>(raw)
+    for (const found of value.results || []) {
+      const item = batch[Math.round(Number(found?.no)) - 1]
+      if (!item || !valid.includes(found.result as FollowUpResult)) continue
+      results.set(item.id, { result: found.result as FollowUpResult, quote: found.quote || '', note: found.note || '' })
+    }
+  }
+  if (!results.size) throw new Error('AI 沒有回傳可用的比對結果，請再試一次')
+  return results
+}
+
+const MAX_COMPARED_SPEAKERS = 14
+const CLIPS_PER_SPEAKER = 2
+const CLIP_SEC = 8
+
+/** Long recordings are transcribed in pieces, so one person can end up with several names. Suggests which to join. */
+export async function suggestSpeakerMerges(params: {
+  meeting: Meeting
+  audioSegments: AudioSegmentRecord[]
+  settings: AISettings
+  onProgress?: (stage: string) => void
+}): Promise<{ merges: SpeakerMerge[]; usedVoice: boolean }> {
+  const { meeting, audioSegments, settings, onProgress } = params
+  const lines = new Map<string, Array<{ sec: number; length: number; text: string; role: SpeakerRole }>>()
+  meeting.transcript.forEach((t, i) => {
+    if (t.source === 'manual' || !t.speaker.trim()) return
+    const next = meeting.transcript.slice(i + 1).find((n) => n.timestampSec > t.timestampSec)
+    const length = Math.min(CLIP_SEC, next ? next.timestampSec - t.timestampSec : CLIP_SEC)
+    const list = lines.get(t.speaker.trim()) || []
+    list.push({ sec: t.timestampSec, length, text: t.text, role: t.role })
+    lines.set(t.speaker.trim(), list)
+  })
+  const speakers = [...lines.entries()].sort((a, b) => b[1].length - a[1].length).slice(0, MAX_COMPARED_SPEAKERS)
+  if (speakers.length < 2) return { merges: [], usedVoice: false }
+
+  const clips: Array<{ speaker: string; blob: Blob }> = []
+  if (settings.provider === 'gemini') {
+    const wanted = speakers.flatMap(([speaker, list]) =>
+      [...list]
+        .filter((l) => l.length >= 3)
+        .sort((a, b) => b.length - a.length || b.text.length - a.text.length)
+        .slice(0, CLIPS_PER_SPEAKER)
+        .map((l) => ({ speaker, sec: l.sec, length: l.length }))
+    )
+    for (const segment of audioSegments) {
+      const inside = wanted.filter((w) => w.sec >= segment.offsetSec && w.sec < segment.offsetSec + segment.durationSec)
+      if (!inside.length || segment.blob.size > MAX_SPLIT_BYTES) continue
+      onProgress?.('擷取每位發言人的聲音片段...')
+      const cut = await extractClips(
+        segment.blob,
+        inside.map((w) => ({ startSec: w.sec - segment.offsetSec, lengthSec: w.length }))
+      )
+      cut?.forEach((blob, i) => blob && clips.push({ speaker: inside[i].speaker, blob }))
+      for (const w of inside) wanted.splice(wanted.indexOf(w), 1)
+    }
+  }
+
+  onProgress?.('AI 正在比對發言人...')
+  const samples = speakers
+    .map(([name, list]) => `■ ${name}（${list[0].role}，${list.length} 段）\n${list
+      .slice()
+      .sort((a, b) => b.text.length - a.text.length)
+      .slice(0, 4)
+      .map((l) => `  [${formatTimecode(l.sec)}] ${l.text.slice(0, 120)}`)
+      .join('\n')}`)
+    .join('\n')
+  const prompt = `會議錄音是分段轉譯的，同一個人可能被標成不同名稱。請找出下列名稱中「其實是同一人」的組合。
+${clips.length ? '前面附上了各發言人的聲音片段，請以音色、性別、語速為主要依據，文字內容為輔。片段開頭或結尾可能混入別人的聲音。' : '沒有聲音可以比對，只能依角色、職責、用語與前後文判斷，請更保守。'}
+- 只有很確定時才列出，不確定就不要列。不同人被併在一起比沒合併更嚴重。
+- to 必須是其中一個現有名稱，優先使用與會名單上的姓名，其次是出現最多次的名稱。
+${buildParticipantsPrompt(meeting.participants, meeting.expectedParticipantCount)}
+【各發言人的發言】
+${samples}
+
+請嚴格回傳 JSON：{"merges":[{"from":["要改掉的名稱"],"to":"保留的名稱","reason":"一句話說明依據"}]}`
+
+  let raw: string
+  if (clips.length) {
+    const parts: Array<Record<string, unknown>> = []
+    for (const clip of clips) {
+      parts.push({ text: `以下是「${clip.speaker}」的聲音片段：` })
+      parts.push({ inlineData: { mimeType: 'audio/wav', data: await blobToBase64(clip.blob) } })
+    }
+    const res = await postGeminiGenerateContent(
+      settings.geminiApiKey.trim(),
+      settings.geminiModel || DEFAULT_GEMINI_MODEL,
+      {
+        contents: [{ role: 'user', parts: [...parts, { text: prompt }] }],
+        generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+      },
+      '比對發言人'
+    )
+    const data = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }
+    raw = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+  } else raw = await callLLMText(settings, prompt)
+
+  const names = new Set(speakers.map(([name]) => name))
+  const taken = new Set<string>()
+  const merges: SpeakerMerge[] = []
+  for (const m of parseModelJson<{ merges?: SpeakerMerge[] }>(raw).value.merges || []) {
+    // Each name may be moved once, and never onto a name that is itself being moved
+    if (!names.has(m?.to) || taken.has(m.to)) continue
+    const from = (m.from || []).filter((n) => names.has(n) && n !== m.to && !taken.has(n) && !merges.some((x) => x.to === n))
+    if (!from.length) continue
+    from.forEach((n) => taken.add(n))
+    merges.push({ from, to: m.to, reason: m.reason || '' })
+  }
+  return { merges, usedVoice: clips.length > 0 }
+}

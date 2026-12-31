@@ -14,6 +14,7 @@ import {
 } from 'docx'
 import * as XLSX from 'xlsx'
 import type { AudioSegmentRecord, GlossaryTerm, Meeting } from '../types/meeting'
+import type { CaseItem } from '../utils/cases'
 import { formatLocalDate, formatTimecode } from '../utils/format'
 
 export function downloadBlob(blob: Blob, filename: string, keepMs = 1000): void {
@@ -203,6 +204,31 @@ export function exportMeetingToExcel(meeting: Meeting): void {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   })
   downloadBlob(blob, `${sanitizeFileName(meeting.title)}_審查意見對照表_${meeting.dateStr}.xlsx`)
+}
+
+/** One table over all reviews of a case, for the final report to the agency. */
+export function exportCaseToExcel(projectCode: string, meetings: Meeting[], items: CaseItem[]): void {
+  const titles = new Map(meetings.map((m) => [m.id, m.dateStr]))
+  const rows = items.map((i) => ({
+    會議日期: i.dateStr,
+    會議名稱: i.meetingTitle,
+    項次: i.orderNo,
+    '委員／單位': i.speaker,
+    審查意見: i.opinion,
+    辦理情形: i.response || '-',
+    修正頁次: i.revisedPage || '-',
+    '後續審查情形（AI 比對，待確認）':
+      i.followUps.map((f) => `${titles.get(f.meetingId) ?? ''} ${f.result}${f.note ? `：${f.note}` : ''}`).join('\n') || '-',
+    是否結案: i.closed ? '已結案' : '未結案',
+  }))
+  const sheet = XLSX.utils.json_to_sheet(rows)
+  sheet['!cols'] = [12, 28, 6, 14, 46, 46, 14, 46, 10].map((wch) => ({ wch }))
+  const wb = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(wb, sheet, '全案辦理情形')
+  const blob = new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  })
+  downloadBlob(blob, `${sanitizeFileName(projectCode)}_全案辦理情形對照表_${formatLocalDate()}.xlsx`)
 }
 
 const FONT_FAMILY = 'Microsoft JhengHei'
