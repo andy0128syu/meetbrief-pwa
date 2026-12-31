@@ -225,7 +225,7 @@ export function SettingsGlossaryView({
                 onChange={(e) => updateSettings({ provider: e.target.value as AIProvider })}
               >
                 <option value="gemini">Google Gemini API（推薦：直傳 2GB 全格式長音檔）</option>
-                <option value="openai-compatible">OpenAI / 自架相容 API（Whisper + GPT / Ollama）</option>
+                <option value="openai-compatible">OpenAI / 自架相容 API（會後轉譯與文字整理）</option>
               </select>
             </div>
 
@@ -265,7 +265,7 @@ export function SettingsGlossaryView({
                     id="openai-model"
                     value={settings.openaiModel}
                     onChange={(e) => updateSettings({ openaiModel: e.target.value })}
-                    placeholder="gpt-4o-mini / gpt-4o / qwen2.5"
+                    placeholder="gpt-6-luna / gpt-6.1-terra / qwen2.5"
                   />
                 </div>
                 <div className="field">

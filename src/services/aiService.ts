@@ -15,6 +15,7 @@ import type {
   SpeakerRole,
   TranscriptEntry,
 } from '../types/meeting'
+import { isOfficialOpenAI, transcribeWithOpenAI } from './openaiTranscription'
 import { parseModelJson } from '../utils/json'
 import { applyGlossaryCorrections, formatTimecode, generateId, resolveAudioMimeType } from '../utils/format'
 
@@ -66,6 +67,7 @@ export function hasConfiguredAIKey(settings: AISettings): boolean {
   return Boolean(settings.openaiApiKey.trim() || settings.openaiBaseUrl.includes('localhost'))
 }
 
+const DEFAULT_OPENAI_MODEL = 'gpt-6-luna'
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite'
 const GEMINI_FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
@@ -166,14 +168,13 @@ async function callOpenAICompatibleText(
 ): Promise<string> {
   const baseUrl = (settings.openaiBaseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')
   const apiKey = settings.openaiApiKey.trim()
-  const model = settings.openaiModel || 'gpt-4o-mini'
+  const model = settings.openaiModel || DEFAULT_OPENAI_MODEL
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`
 
-  const body: Record<string, unknown> = {
+  const body = {
     model,
-    temperature: 0.2,
     messages: [
       {
         role: 'system',
@@ -181,14 +182,18 @@ async function callOpenAICompatibleText(
       },
       { role: 'user', content: prompt },
     ],
+  }
+  // Current OpenAI models reject a custom temperature while reasoning
+  const tuning = {
+    ...(isOfficialOpenAI(baseUrl) ? {} : { temperature: 0.2 }),
     ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
   }
+  const send = (payload: Record<string, unknown>) =>
+    fetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(payload) })
 
-  const res = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  })
+  let res = await send({ ...body, ...tuning })
+  // Optional parameters differ between models; the prompt alone already asks for JSON
+  if (res.status === 400) res = await send(body)
 
   if (!res.ok) {
     const errText = await res.text()
@@ -639,35 +644,22 @@ ${context}
       if (uploadedFileName) cleanupGeminiFiles(apiKey, [uploadedFileName])
     }
   } else {
-    // OpenAI-compatible path: Whisper transcription -> LLM refinement in batches
+    // OpenAI-compatible path: speech-to-text -> LLM refinement in batches
     const baseUrl = (settings.openaiBaseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')
     const apiKey = settings.openaiApiKey.trim()
-    onProgress?.('上傳音檔至 Whisper 語音辨識引擎...', 30)
-
-    const formData = new FormData()
-    formData.append('file', file, fileName)
-    formData.append('model', 'whisper-1')
-    formData.append('language', 'zh')
-    formData.append('response_format', 'verbose_json')
-
-    const whisperRes = await fetch(`${baseUrl}/audio/transcriptions`, {
-      method: 'POST',
-      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
-      body: formData,
+    onProgress?.('準備音檔並送出語音轉譯...', 15)
+    const speech = await transcribeWithOpenAI({
+      baseUrl,
+      apiKey,
+      file,
+      fileName,
+      meetingTitle,
+      glossary,
+      onProgress: (done, total) =>
+        onProgress?.(`語音轉譯中 (${done}/${total})...`, 15 + Math.round((done / total) * 30)),
     })
-    if (!whisperRes.ok) {
-      const errText = await whisperRes.text()
-      throw new Error(`Whisper 轉譯失敗 (${whisperRes.status})：${errText.slice(0, 240)}`)
-    }
-    const whisperData = (await whisperRes.json()) as {
-      text?: string
-      segments?: Array<{ start: number; text: string }>
-    }
-    const segments: RawTranscriptEntry[] = (
-      whisperData.segments?.length ? whisperData.segments : [{ start: 0, text: whisperData.text || '' }]
-    )
-      .filter((seg) => seg.text.trim())
-      .map((seg) => ({ timestampSec: seg.start, speaker: '發言人', role: '未指定', text: seg.text.trim() }))
+    warnings.push(...speech.warnings)
+    const segments: RawTranscriptEntry[] = speech.lines.map((l) => ({ ...l, speaker: '發言人', role: '未指定' }))
 
     const batches: RawTranscriptEntry[][] = []
     let size = Infinity
@@ -690,7 +682,7 @@ ${context}
         const { value, truncated } = parseModelJson<{ transcript?: RawTranscriptEntry[] }>(
           await callOpenAICompatibleText(
             settings,
-            `請為會議「${meetingTitle}」的語音辨識結果修正錯字與標點並判斷發言人，不要省略或摘要。每行開頭的數字是 timestampSec。\n${transcriptRules}\n\n【語音辨識內容】\n${lines}`
+            `請為會議「${meetingTitle}」的語音辨識結果修正錯字與標點，統一為繁體中文，並判斷發言人。不要省略或摘要。每行開頭的數字是該行起始的 timestampSec；一行內有多人發言時請依發言人拆開，並依順序估計時間。\n${transcriptRules}\n\n【語音辨識內容】\n${lines}`
           )
         )
         if (!truncated && value.transcript?.length) refined = value.transcript

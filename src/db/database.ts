@@ -9,6 +9,7 @@ import type {
   RecordingChunk,
   ReferenceFileRecord,
 } from '../types/meeting'
+import { isOfficialOpenAI } from '../services/openaiTranscription'
 import { formatLocalDate } from '../utils/format'
 
 class MeetBriefDB extends Dexie {
@@ -43,7 +44,7 @@ export const DEFAULT_AI_SETTINGS: AISettings = {
   geminiModel: 'gemini-3.5-flash-lite',
   openaiApiKey: '',
   openaiBaseUrl: 'https://api.openai.com/v1',
-  openaiModel: 'gpt-4o-mini',
+  openaiModel: 'gpt-6-luna',
   autoExtractIntervalMin: 0,
   speakerDefaultRole: '審查委員',
   organizationName: '專案顧問團隊',
@@ -61,6 +62,9 @@ const RETIRED_GEMINI_MODELS = new Set([
   'gemini-2.5-pro',
   'gemini-3.5-flash',
 ])
+
+// OpenAI shuts these down on 2027-01-14; self-hosted servers may still use any name
+const RETIRED_OPENAI_MODELS = new Set(['gpt-4o-mini', 'gpt-4o-mini-2024-07-18'])
 
 export const DEFAULT_PARTICIPANTS: Participant[] = [
   { id: 'p-1', name: '主席／長官', role: '主席／長官', voiceHint: '負責開場主持與點名委員發言' },
@@ -112,6 +116,10 @@ export function loadAISettings(): AISettings {
     const merged = { ...DEFAULT_AI_SETTINGS, ...JSON.parse(raw) } as AISettings
     if (!merged.geminiModel || RETIRED_GEMINI_MODELS.has(merged.geminiModel)) {
       merged.geminiModel = DEFAULT_AI_SETTINGS.geminiModel
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(merged))
+    }
+    if (isOfficialOpenAI(merged.openaiBaseUrl) && RETIRED_OPENAI_MODELS.has(merged.openaiModel)) {
+      merged.openaiModel = DEFAULT_AI_SETTINGS.openaiModel
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(merged))
     }
     return merged

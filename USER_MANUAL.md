@@ -107,7 +107,7 @@ flowchart LR
 ### 選用：改用 OpenAI 或公司內部自架模型（Ollama / vLLM）
 在「設定與詞庫」將 **AI 服務供應商** 改選為 **`OpenAI / 自架相容 API`**，依序填入：
 - **API Base URL**：預設 `https://api.openai.com/v1`（自架 Ollama 可改為 `http://localhost:11434/v1`）
-- **模型名稱**：如 `gpt-4o-mini`、`gpt-4o` 或內部模型名稱
+- **模型名稱**：如 `gpt-6-luna`、`gpt-6.1-terra` 或內部模型名稱（使用 OpenAI 官方服務時，語音轉譯固定使用 `gpt-transcribe`；自架服務使用 Whisper 相容介面）
 - **API Key**：貼上 `sk-...` 金鑰後點擊「測試連線」
 
 ---
