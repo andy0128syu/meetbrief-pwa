@@ -12,11 +12,53 @@ const ROUND_DELAYS_MS = [3_000, 8_000, 20_000, 40_000]
 /** The AI service refused or did not answer; the audio or prompt itself may be fine. */
 export class AIServiceError extends Error {}
 
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  )
+}
+
+export function createUserAbortError(): DOMException {
+  return new DOMException('已取消操作', 'AbortError')
+}
+
+export function combineSignals(timeoutMs: number, external?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  if (!external) return timeout
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([timeout, external])
+  const ctrl = new AbortController()
+  const onAbort = () => ctrl.abort(external.aborted ? external.reason : timeout.reason)
+  if (external.aborted || timeout.aborted) {
+    onAbort()
+    return ctrl.signal
+  }
+  external.addEventListener('abort', onAbort, { once: true })
+  timeout.addEventListener('abort', onAbort, { once: true })
+  return ctrl.signal
+}
+
+export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createUserAbortError())
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(createUserAbortError())
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export interface GeminiRequestOptions {
   /** How often to go through all models before giving up. */
   rounds?: number
   timeoutMs?: number
   onWait?: (seconds: number) => void
+  signal?: AbortSignal
 }
 
 const unavailableUntil = new Map<string, number>()
@@ -45,17 +87,18 @@ export async function postGeminiGenerateContent(
   preferredModel: string,
   payload: Record<string, unknown>,
   label: string,
-  { rounds = 3, timeoutMs = 240_000, onWait }: GeminiRequestOptions = {}
+  { rounds = 3, timeoutMs = 240_000, onWait, signal }: GeminiRequestOptions = {}
 ): Promise<Response> {
   const models = Array.from(new Set([preferredModel || DEFAULT_GEMINI_MODEL, ...FALLBACK_MODELS]))
   const body = JSON.stringify(payload)
   let reason = ''
 
   for (let round = 0; round < rounds; round += 1) {
+    if (signal?.aborted) throw createUserAbortError()
     if (round > 0) {
       const delay = ROUND_DELAYS_MS[Math.min(round, ROUND_DELAYS_MS.length) - 1] * (1 + Math.random() * 0.3)
       onWait?.(Math.round(delay / 1000))
-      await new Promise((r) => setTimeout(r, delay))
+      await sleepAbortable(delay, signal)
     }
     const now = Date.now()
     const busy = (model: string) => (unavailableUntil.get(model) ?? 0) > now
@@ -64,6 +107,7 @@ export async function postGeminiGenerateContent(
     )
 
     for (const model of order) {
+      if (signal?.aborted) throw createUserAbortError()
       let status: number
       let text: string
       try {
@@ -73,13 +117,14 @@ export async function postGeminiGenerateContent(
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
             body,
-            signal: AbortSignal.timeout(timeoutMs),
+            signal: combineSignals(timeoutMs, signal),
           }
         )
         status = res.status
         // Read here, so a connection lost halfway through the reply is retried as well
         text = await res.text()
       } catch (err) {
+        if (signal?.aborted || isAbortError(err)) throw createUserAbortError()
         if (err instanceof DOMException && err.name === 'TimeoutError') {
           unavailableUntil.set(model, Date.now() + BUSY_COOLDOWN_MS)
           reason = `AI 超過 ${Math.round(timeoutMs / 1000)} 秒沒有回應`

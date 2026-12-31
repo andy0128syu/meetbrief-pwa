@@ -8,35 +8,45 @@ import {
   FileText,
   Menu,
   Mic,
+  Moon,
   Plus,
+  RefreshCw,
   Settings,
+  Sun,
   Trash2,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AudioImportView, type ImportJob, type ImportNote } from './components/AudioImportView'
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { ImportJob, ImportNote } from './components/AudioImportView'
 import { FullPageNotice } from './components/FullPageNotice'
-import { InstallModal } from './components/InstallModal'
 import { LiveStudioView } from './components/LiveStudioView'
-import { MinutesExportView } from './components/MinutesExportView'
-import { ParticipantsModal } from './components/ParticipantsModal'
 import { RecordingBar } from './components/RecordingBar'
-import { SettingsGlossaryView } from './components/SettingsGlossaryView'
-import { UserManualModal } from './components/UserManualModal'
+import type { PdfJob } from './components/ReferenceFilesPanel'
 import {
+  DEFAULT_AI_SETTINGS,
   DEFAULT_PARTICIPANTS,
+  clearAllSensitiveLocalData,
   createDemoMeetings,
   db,
   initializeDatabaseIfEmpty,
   loadAISettings,
   saveAISettings,
 } from './db/database'
+import { MeetingPersistenceQueue } from './db/persistence'
 import { useLiveRecorder } from './hooks/useLiveRecorder'
-import { useSingleWindow } from './hooks/useSingleWindow'
+import { useMeetingAudio } from './hooks/useMeetingAudio'
 import { usePWAInstall } from './hooks/usePWAInstall'
-import { type SpeakerMark, hasConfiguredAIKey, transcribeLiveWindow } from './services/aiService'
-import { type LiveJob, type LiveStatus, LiveTranscriber } from './services/liveTranscriber'
+import { usePWAUpdate } from './hooks/usePWAUpdate'
+import { useSingleWindow } from './hooks/useSingleWindow'
+import {
+  type SpeakerMark,
+  clearCachedGeminiFiles,
+  hasConfiguredAIKey,
+  hydrateUnfinishedSegmentIds,
+  transcribeLiveWindow,
+} from './services/aiService'
 import { restoreBackup } from './services/backupService'
+import { type LiveJob, type LiveStatus, LiveTranscriber } from './services/liveTranscriber'
 import { recoverInterruptedRecordings } from './services/recordingStore'
 import type {
   AISettings,
@@ -51,6 +61,25 @@ import type {
 import { formatLocalDate, generateId } from './utils/format'
 import { applyLiveTranscript } from './utils/liveMerge'
 import { encodeWav } from './utils/pcm'
+
+const AudioImportView = lazy(() =>
+  import('./components/AudioImportView').then((m) => ({ default: m.AudioImportView }))
+)
+const MinutesExportView = lazy(() =>
+  import('./components/MinutesExportView').then((m) => ({ default: m.MinutesExportView }))
+)
+const SettingsGlossaryView = lazy(() =>
+  import('./components/SettingsGlossaryView').then((m) => ({ default: m.SettingsGlossaryView }))
+)
+const ParticipantsModal = lazy(() =>
+  import('./components/ParticipantsModal').then((m) => ({ default: m.ParticipantsModal }))
+)
+const UserManualModal = lazy(() =>
+  import('./components/UserManualModal').then((m) => ({ default: m.UserManualModal }))
+)
+const InstallModal = lazy(() =>
+  import('./components/InstallModal').then((m) => ({ default: m.InstallModal }))
+)
 
 interface ActiveSpeaker {
   name: string
@@ -96,6 +125,12 @@ function createBlankMeeting(title = '新審查／工作會議', roleMode: AppRol
   }
 }
 
+const LazyFallback = (
+  <div style={{ display: 'flex', height: '100%', alignItems: 'center', justifyContent: 'center', color: 'var(--ink-muted)' }}>
+    正在載入介面...
+  </div>
+)
+
 export default function App() {
   const [ready, setReady] = useState(false)
   const [meetings, setMeetings] = useState<Meeting[]>([])
@@ -114,20 +149,41 @@ export default function App() {
 
   const [bootError, setBootError] = useState('')
   const [saveFailed, setSaveFailed] = useState(false)
-  const unsavedIdsRef = useRef(new Set<string>())
-  // Kept here because a transcription goes on after its tab is left
+
+  // Kept at app level because transcription and PDF analysis continue after switching tabs
   const [importJob, setImportJob] = useState<ImportJob | null>(null)
   const [importNotes, setImportNotes] = useState<Record<string, ImportNote>>({})
+  const importAbortRef = useRef<AbortController | null>(null)
+
+  const [pdfJob, setPdfJob] = useState<PdfJob | null>(null)
+  const pdfAbortRef = useRef<AbortController | null>(null)
+
   const handleImportNote = useCallback(
     (meetingId: string, note: ImportNote) => setImportNotes((prev) => ({ ...prev, [meetingId]: note })),
     []
   )
   const appWindow = useSingleWindow()
   const isActiveWindow = appWindow.state === 'active'
-
   const [speakers, setSpeakers] = useState<Record<string, ActiveSpeaker>>({})
 
   const pwa = usePWAInstall()
+  const pwaUpdate = usePWAUpdate()
+
+  // Apply light/dark/system theme to documentElement
+  useEffect(() => {
+    const mode = settings.theme || 'light'
+    const apply = () => {
+      const dark =
+        mode === 'dark' ||
+        (mode === 'system' && window.matchMedia?.('(prefers-color-scheme: dark)').matches)
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+    }
+    apply()
+    if (mode !== 'system' || !window.matchMedia) return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    mq.addEventListener('change', apply)
+    return () => mq.removeEventListener('change', apply)
+  }, [settings.theme])
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg)
@@ -139,13 +195,40 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [toastMsg])
 
+  // Debounced, serialized IndexedDB persistence queue (never calls put inside React state updaters)
+  const persistenceRef = useRef<MeetingPersistenceQueue | null>(null)
+  useEffect(() => {
+    const queue = new MeetingPersistenceQueue((m) => db.meetings.put(m), setSaveFailed, 350)
+    persistenceRef.current = queue
+    const flushOnHide = () => {
+      if (document.visibilityState === 'hidden') void queue.flushAll()
+    }
+    const flushNow = () => {
+      void queue.flushAll()
+    }
+    document.addEventListener('visibilitychange', flushOnHide)
+    window.addEventListener('pagehide', flushNow)
+    window.addEventListener('beforeunload', flushNow)
+    return () => {
+      document.removeEventListener('visibilitychange', flushOnHide)
+      window.removeEventListener('pagehide', flushNow)
+      window.removeEventListener('beforeunload', flushNow)
+      void queue.flushAll()
+      queue.dispose()
+      persistenceRef.current = null
+    }
+  }, [])
+
   // Initial IndexedDB hydration
   useEffect(() => {
     if (!isActiveWindow) return
     let mounted = true
     const boot = async () => {
       await initializeDatabaseIfEmpty()
-      const recovered = await recoverInterruptedRecordings().catch(() => 0)
+      const [recovered] = await Promise.all([
+        recoverInterruptedRecordings().catch(() => 0),
+        hydrateUnfinishedSegmentIds().catch(() => undefined),
+      ])
       const allMeetings = await db.meetings.orderBy('updatedAt').reverse().toArray()
       const allGlossary = await db.glossary.toArray()
       if (!mounted) return
@@ -167,11 +250,7 @@ export default function App() {
 
   // Load audio segments and PDF reference files for active meeting
   useEffect(() => {
-    if (!activeMeetingId) {
-      setAudioSegments([])
-      setReferenceFiles([])
-      return
-    }
+    if (!activeMeetingId) return
     let mounted = true
     db.audioSegments
       .where('meetingId')
@@ -207,24 +286,28 @@ export default function App() {
     return activeMeeting.questions.filter((q) => q.status !== 'answered').length
   }, [activeMeeting])
 
+  // Keep a ref to latest meetings so persistence scheduling stays outside state updaters
+  const meetingsRef = useRef(meetings)
+  useLayoutEffect(() => {
+    meetingsRef.current = meetings
+  })
+
   const updateMeetingById = useCallback((id: string, updater: (prev: Meeting) => Meeting) => {
-    setMeetings((prevList) =>
-      prevList.map((m) => {
+    if (!id) return
+    setMeetings((prevList) => {
+      let changed: Meeting | null = null
+      const nextList = prevList.map((m) => {
         if (m.id !== id) return m
         const updated = updater(m)
-        db.meetings.put(updated).then(
-          () => {
-            unsavedIdsRef.current.delete(id)
-            setSaveFailed(unsavedIdsRef.current.size > 0)
-          },
-          () => {
-            unsavedIdsRef.current.add(id)
-            setSaveFailed(true)
-          }
-        )
+        if (updated !== m) changed = updated
         return updated
       })
-    )
+      if (changed) {
+        const snapshot = changed
+        queueMicrotask(() => persistenceRef.current?.schedule(snapshot))
+      }
+      return nextList
+    })
   }, [])
 
   const activeId = activeMeeting?.id ?? ''
@@ -238,6 +321,9 @@ export default function App() {
   useEffect(() => {
     activeIdRef.current = activeId
   }, [activeId])
+
+  // Shared audio player persists across LiveStudioView & MinutesExportView tabs
+  const meetingAudio = useMeetingAudio(audioSegments)
 
   // Recordings and imports can finish after the user has moved on to another meeting
   const handleSegmentAdded = useCallback((seg: AudioSegmentRecord) => {
@@ -270,12 +356,13 @@ export default function App() {
     [glossary, recordingMeeting?.terms]
   )
 
-  const liveAIReady = settings.liveAI && settings.provider === 'gemini' && Boolean(settings.geminiApiKey.trim())
+  // Live AI now works for both Gemini and OpenAI-compatible / self-hosted servers
+  const liveAIReady = settings.liveAI && hasConfiguredAIKey(settings)
   const [liveStatus, setLiveStatus] = useState<LiveStatus>({ busy: false, doneSec: null, queuedSec: 0, error: '' })
   const speakerMarksRef = useRef<SpeakerMark[]>([])
 
   const processLiveJob = async (job: LiveJob) => {
-    const meeting = meetings.find((m) => m.id === job.meetingId)
+    const meeting = meetingsRef.current.find((m) => m.id === job.meetingId)
     if (!meeting) return
     const marks = speakerMarksRef.current
     const current = marks.filter((m) => m.sec <= job.startSec).slice(-1)
@@ -292,25 +379,34 @@ export default function App() {
     updateMeetingById(job.meetingId, (prev) => applyLiveTranscript(prev, job, entries, questions))
     if (questions.length > 0) showToast(`AI 即時抓到 ${questions.length} 項新提問，回覆小抄已備妥`)
   }
-  // The transcriber outlives renders, so it always calls the latest closure
   const processLiveJobRef = useRef(processLiveJob)
-  useEffect(() => {
+  useLayoutEffect(() => {
     processLiveJobRef.current = processLiveJob
   })
-  const [liveTranscriber] = useState(
-    () => new LiveTranscriber((job) => processLiveJobRef.current(job), setLiveStatus)
-  )
+  const liveTranscriberRef = useRef<LiveTranscriber | null>(null)
+  useEffect(() => {
+    const instance = new LiveTranscriber((job) => processLiveJobRef.current(job), setLiveStatus)
+    liveTranscriberRef.current = instance
+    return () => {
+      instance.clear()
+      liveTranscriberRef.current = null
+    }
+  }, [])
 
   const handleToggleLiveAI = () => {
-    if (settings.provider !== 'gemini' || !settings.geminiApiKey.trim()) {
-      showToast('AI 即時轉譯需要 Gemini API Key，請先到「設定與詞庫」填入')
+    if (!hasConfiguredAIKey(settings)) {
+      showToast('AI 即時轉譯需要先設定 Gemini 或 OpenAI 相容金鑰，請先到「設定與詞庫」填入')
       return
     }
     const next = { ...settings, liveAI: !settings.liveAI }
     saveAISettings(next)
     setSettings(next)
-    if (!next.liveAI) liveTranscriber.clear()
-    showToast(next.liveAI ? '已開啟 AI 即時轉譯：錄音時會將聲音傳送給 Gemini' : '已關閉 AI 即時轉譯')
+    if (!next.liveAI) liveTranscriberRef.current?.clear()
+    showToast(
+      next.liveAI
+        ? `已開啟 AI 即時轉譯（${settings.provider === 'gemini' ? 'Gemini' : 'OpenAI／自架相容'}）`
+        : '已關閉 AI 即時轉譯'
+    )
   }
 
   // Lives at app level: switching tabs or meetings must never interrupt a recording
@@ -318,6 +414,9 @@ export default function App() {
     glossary: recordingGlossary,
     speaker: recordingSpeaker.name,
     role: recordingSpeaker.role,
+    liveAIEnabled: liveAIReady,
+    micDeviceId: settings.micDeviceId,
+    farFieldMode: settings.farFieldMode,
     onTranscriptCommit: (meetingId, entry) =>
       updateMeetingById(meetingId, (prev) => ({
         ...prev,
@@ -331,9 +430,9 @@ export default function App() {
         durationSec: Math.max(prev.durationSec, totalSec),
       })),
     onAudioWindow: (meetingId, window) => {
-      if (liveAIReady) liveTranscriber.enqueue({ ...window, meetingId })
+      if (liveAIReady) liveTranscriberRef.current?.enqueue({ ...window, meetingId })
     },
-    onStopped: () => liveTranscriber.finish(),
+    onStopped: () => liveTranscriberRef.current?.finish(),
   })
 
   const positionRef = useRef(0)
@@ -353,7 +452,7 @@ export default function App() {
     if (!activeMeeting) return
     setRecordingId(activeMeeting.id)
     speakerMarksRef.current = []
-    liveTranscriber.reset()
+    liveTranscriberRef.current?.reset()
     void recorder.startRecording({
       meetingId: activeMeeting.id,
       startOffsetSec: activeMeeting.durationSec || 0,
@@ -438,9 +537,12 @@ export default function App() {
       showToast('此會議正在錄音，請先結束錄音再移除')
       return
     }
+    persistenceRef.current?.cancel(id)
+    const segs = await db.audioSegments.where('meetingId').equals(id).toArray()
     await db.meetings.delete(id)
     await db.audioSegments.where('meetingId').equals(id).delete()
     await db.referenceFiles.where('meetingId').equals(id).delete()
+    for (const s of segs) await db.transcriptionProgress.delete(s.id).catch(() => {})
     setMeetings((prev) => {
       const remaining = prev.filter((m) => m.id !== id)
       if (remaining.length === 0) {
@@ -465,6 +567,7 @@ export default function App() {
       return
     }
     for (const id of demoIds) {
+      persistenceRef.current?.cancel(id)
       await db.meetings.delete(id)
       await db.audioSegments.where('meetingId').equals(id).delete()
       await db.referenceFiles.where('meetingId').equals(id).delete()
@@ -486,9 +589,14 @@ export default function App() {
     showToast(`已移除 ${demoIds.length} 筆範例會議`)
   }
 
-  const handleRestoreBackup = async (file: File, onProgress: (message: string) => void) => {
+  const handleRestoreBackup = async (
+    file: File,
+    onProgress: (message: string) => void,
+    password?: string
+  ) => {
     if (recorder.isRecording) throw new Error('錄音進行中，請先結束錄音再還原備份')
-    const result = await restoreBackup(file, onProgress)
+    await persistenceRef.current?.flushAll()
+    const result = await restoreBackup(file, onProgress, password)
     const allMeetings = await db.meetings.orderBy('updatedAt').reverse().toArray()
     setMeetings(allMeetings)
     setGlossary(await db.glossary.toArray())
@@ -496,6 +604,31 @@ export default function App() {
     setAudioSegments(await db.audioSegments.where('meetingId').equals(activeId).sortBy('createdAt'))
     setReferenceFiles(await db.referenceFiles.where('meetingId').equals(activeId).sortBy('createdAt'))
     return result
+  }
+
+  const handleMediaCleared = useCallback((meetingId: string) => {
+    if (meetingId !== activeIdRef.current) return
+    setAudioSegments([])
+    setReferenceFiles([])
+  }, [])
+
+  const handleClearAllLocalData = async () => {
+    if (recorder.isRecording) {
+      showToast('錄音進行中，請先結束錄音再清除資料')
+      return
+    }
+    clearCachedGeminiFiles(settings.geminiApiKey)
+    importAbortRef.current?.abort()
+    pdfAbortRef.current?.abort()
+    await clearAllSensitiveLocalData()
+    const fresh = createBlankMeeting()
+    await db.meetings.put(fresh)
+    setMeetings([fresh])
+    setActiveMeetingId(fresh.id)
+    setAudioSegments([])
+    setReferenceFiles([])
+    setSettings({ ...DEFAULT_AI_SETTINGS })
+    showToast('已清除此裝置內所有會議、錄音、PDF 與 API 金鑰')
   }
 
   const handleResetDemos = async () => {
@@ -512,10 +645,17 @@ export default function App() {
     showToast('已重新載入兩組虛構會議範例！')
   }
 
+  const handleToggleThemeQuick = () => {
+    const nextTheme = (settings.theme || 'light') === 'dark' ? 'light' : 'dark'
+    const next = { ...settings, theme: nextTheme as AISettings['theme'] }
+    saveAISettings(next)
+    setSettings(next)
+  }
+
   const aiReady = hasConfiguredAIKey(settings)
   const hasDemoMeetings = useMemo(() => meetings.some((m) => m.isDemo), [meetings])
 
-  const isBusy = recorder.isRecording || recorder.unsavedSegments.length > 0 || importJob !== null
+  const isBusy = recorder.isRecording || recorder.unsavedSegments.length > 0 || importJob !== null || pdfJob !== null
   if (appWindow.state === 'blocked' && !(ready && isBusy)) {
     return (
       <FullPageNotice title="MeetBrief 已在另一個視窗開啟">
@@ -803,8 +943,8 @@ export default function App() {
               onClick={() => setActiveTab('minutes')}
             >
               <FileText size={15} />
-              {isReviewerMode ? '書面與意見單' : '紀錄與匯出'}
-              {referenceFiles.length > 0 && (
+              {pdfJob ? `PDF ${pdfJob.percent}%` : isReviewerMode ? '書面與意見單' : '紀錄與匯出'}
+              {!pdfJob && referenceFiles.length > 0 && (
                 <span className="tab-badge" style={{ background: 'var(--accent)' }}>
                   {referenceFiles.length}
                 </span>
@@ -822,6 +962,15 @@ export default function App() {
           </nav>
 
           <div className="topbar-right">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={handleToggleThemeQuick}
+              title={settings.theme === 'dark' ? '切換為淺色主題' : '切換為簡報室深色護眼主題'}
+              aria-label="切換淺色或深色主題"
+            >
+              {settings.theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
             <button
               id="btn-open-manual"
               type="button"
@@ -841,6 +990,20 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {/* Safe PWA update banner (deferred whenever recording is active) */}
+        {pwaUpdate.updateAvailable && !recorder.isRecording && (
+          <div className="notice-banner info" role="status" style={{ alignItems: 'center', margin: '8px 18px 0' }}>
+            <RefreshCw size={14} style={{ flexShrink: 0 }} />
+            <span style={{ flex: 1 }}>議錄助手有新版本可用，點擊更新以套用最新修復與功能（本機資料不會遺失）。</span>
+            <button type="button" className="btn btn-primary btn-xs" onClick={pwaUpdate.applyUpdate}>
+              立即更新
+            </button>
+            <button type="button" className="btn btn-ghost btn-xs" onClick={pwaUpdate.dismissUpdate}>
+              稍後
+            </button>
+          </div>
+        )}
 
         {recorder.isRecording &&
           (activeTab !== 'live' || recorder.recordingMeetingId !== activeMeeting.id) && (
@@ -877,8 +1040,7 @@ export default function App() {
               onClick={() =>
                 db.meetings.bulkPut(meetings).then(
                   () => {
-                    unsavedIdsRef.current.clear()
-                    setSaveFailed(false)
+                    persistenceRef.current?.clearFailures()
                     showToast('已重新儲存')
                   },
                   () => showToast('仍無法儲存，請先清出空間')
@@ -905,6 +1067,7 @@ export default function App() {
             <LiveStudioView
               meeting={activeMeeting}
               audioSegments={audioSegments}
+              audio={meetingAudio}
               referenceFiles={referenceFiles}
               settings={settings}
               glossary={activeGlossary}
@@ -926,62 +1089,76 @@ export default function App() {
           )}
 
           {activeTab === 'import' && (
-            <AudioImportView
-              meeting={activeMeeting}
-              audioSegments={audioSegments}
-              settings={settings}
-              glossary={activeGlossary}
-              onUpdateMeeting={handleUpdateActiveMeeting}
-              onCreateMeetingWithAudio={handleCreateMeetingWithAudio}
-              onSegmentAdded={handleSegmentAdded}
-              job={importJob}
-              onJobChange={setImportJob}
-              note={importNotes[activeMeeting.id]}
-              onNoteChange={handleImportNote}
-              onSegmentDeleted={(id) =>
-                setAudioSegments((prev) => prev.filter((item) => item.id !== id))
-              }
-              onNotify={showToast}
-              onGoToSettings={() => setActiveTab('settings')}
-              onOpenParticipants={(tab = 'roster') => setParticipantsModalTab(tab)}
-            />
+            <Suspense fallback={LazyFallback}>
+              <AudioImportView
+                meeting={activeMeeting}
+                audioSegments={audioSegments}
+                settings={settings}
+                glossary={activeGlossary}
+                onUpdateMeeting={handleUpdateActiveMeeting}
+                onCreateMeetingWithAudio={handleCreateMeetingWithAudio}
+                onSegmentAdded={handleSegmentAdded}
+                job={importJob}
+                onJobChange={setImportJob}
+                abortRef={importAbortRef}
+                onCancelJob={() => importAbortRef.current?.abort()}
+                note={importNotes[activeMeeting.id]}
+                onNoteChange={handleImportNote}
+                onSegmentDeleted={(id) =>
+                  setAudioSegments((prev) => prev.filter((item) => item.id !== id))
+                }
+                onNotify={showToast}
+                onGoToSettings={() => setActiveTab('settings')}
+                onOpenParticipants={(tab = 'roster') => setParticipantsModalTab(tab)}
+              />
+            </Suspense>
           )}
 
           {activeTab === 'minutes' && (
-            <MinutesExportView
-              meeting={activeMeeting}
-              meetings={meetings}
-              audioSegments={audioSegments}
-              onUpdateMeetingById={updateMeetingById}
-              onOpenMeeting={setActiveMeetingId}
-              onCreateNextReview={() => void handleCreateNextReview()}
-              onLearnTerm={handleLearnTerm}
-              referenceFiles={referenceFiles}
-              settings={settings}
-              glossary={activeGlossary}
-              onUpdateMeeting={handleUpdateActiveMeeting}
-              onReferenceFileAdded={(file) => setReferenceFiles((prev) => [...prev, file])}
-              onReferenceFileDeleted={(id) =>
-                setReferenceFiles((prev) => prev.filter((item) => item.id !== id))
-              }
-              onGoToLive={() => setActiveTab('live')}
-              onNotify={showToast}
-            />
+            <Suspense fallback={LazyFallback}>
+              <MinutesExportView
+                meeting={activeMeeting}
+                meetings={meetings}
+                audio={meetingAudio}
+                pdfJob={pdfJob}
+                onPdfJobChange={setPdfJob}
+                pdfAbortRef={pdfAbortRef}
+                onCancelPdfJob={() => pdfAbortRef.current?.abort()}
+                onUpdateMeetingById={updateMeetingById}
+                onOpenMeeting={setActiveMeetingId}
+                onCreateNextReview={() => void handleCreateNextReview()}
+                onLearnTerm={handleLearnTerm}
+                referenceFiles={referenceFiles}
+                settings={settings}
+                glossary={activeGlossary}
+                onUpdateMeeting={handleUpdateActiveMeeting}
+                onReferenceFileAdded={(file) => setReferenceFiles((prev) => [...prev, file])}
+                onReferenceFileDeleted={(id) =>
+                  setReferenceFiles((prev) => prev.filter((item) => item.id !== id))
+                }
+                onGoToLive={() => setActiveTab('live')}
+                onNotify={showToast}
+              />
+            </Suspense>
           )}
 
           {activeTab === 'settings' && (
-            <SettingsGlossaryView
-              settings={settings}
-              glossary={glossary}
-              meetings={meetings}
-              onSettingsChange={setSettings}
-              onGlossaryChange={setGlossary}
-              activeMeeting={activeMeeting}
-              isRecording={recorder.isRecording}
-              onRestoreBackup={handleRestoreBackup}
-              onResetDemos={handleResetDemos}
-              onNotify={showToast}
-            />
+            <Suspense fallback={LazyFallback}>
+              <SettingsGlossaryView
+                settings={settings}
+                glossary={glossary}
+                meetings={meetings}
+                onSettingsChange={setSettings}
+                onGlossaryChange={setGlossary}
+                activeMeeting={activeMeeting}
+                isRecording={recorder.isRecording}
+                onRestoreBackup={handleRestoreBackup}
+                onMediaCleared={handleMediaCleared}
+                onClearAllLocalData={handleClearAllLocalData}
+                onResetDemos={handleResetDemos}
+                onNotify={showToast}
+              />
+            </Suspense>
           )}
         </main>
 
@@ -1009,7 +1186,7 @@ export default function App() {
             onClick={() => setActiveTab('minutes')}
           >
             <FileText size={19} />
-            <span>{isReviewerMode ? '書面意見' : '紀錄匯出'}</span>
+            <span>{pdfJob ? `PDF ${pdfJob.percent}%` : isReviewerMode ? '書面意見' : '紀錄匯出'}</span>
           </button>
           <button
             type="button"
@@ -1024,33 +1201,39 @@ export default function App() {
 
       {/* Participant Roster & Batch Rename Modal */}
       {participantsModalTab && (
-        <ParticipantsModal
-          meeting={activeMeeting}
-          initialTab={participantsModalTab}
-          audioSegments={audioSegments}
-          settings={settings}
-          onUpdateMeeting={handleUpdateActiveMeeting}
-          onNotify={showToast}
-          onClose={() => setParticipantsModalTab(null)}
-        />
+        <Suspense fallback={null}>
+          <ParticipantsModal
+            meeting={activeMeeting}
+            initialTab={participantsModalTab}
+            audioSegments={audioSegments}
+            settings={settings}
+            onUpdateMeeting={handleUpdateActiveMeeting}
+            onNotify={showToast}
+            onClose={() => setParticipantsModalTab(null)}
+          />
+        </Suspense>
       )}
 
       {/* Built-in User Manual Modal */}
       {manualModalOpen && (
-        <UserManualModal
-          onClose={() => setManualModalOpen(false)}
-          onOpenInstallModal={() => setInstallModalOpen(true)}
-        />
+        <Suspense fallback={null}>
+          <UserManualModal
+            onClose={() => setManualModalOpen(false)}
+            onOpenInstallModal={() => setInstallModalOpen(true)}
+          />
+        </Suspense>
       )}
 
       {/* PWA Cross-Platform Install Modal */}
       {installModalOpen && (
-        <InstallModal
-          canDirectInstall={pwa.canDirectInstall}
-          isInstalled={pwa.isInstalled}
-          onDirectInstall={pwa.promptInstall}
-          onClose={() => setInstallModalOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <InstallModal
+            canDirectInstall={pwa.canDirectInstall}
+            isInstalled={pwa.isInstalled}
+            onDirectInstall={pwa.promptInstall}
+            onClose={() => setInstallModalOpen(false)}
+          />
+        </Suspense>
       )}
 
       {/* Toast Notification */}

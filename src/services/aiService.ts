@@ -18,7 +18,17 @@ import type {
   SpeakerRole,
   TranscriptEntry,
 } from '../types/meeting'
-import { AIServiceError, DEFAULT_GEMINI_MODEL, type GeminiRequestOptions, postGeminiGenerateContent } from './geminiClient'
+import { db } from '../db/database'
+import {
+  AIServiceError,
+  DEFAULT_GEMINI_MODEL,
+  type GeminiRequestOptions,
+  combineSignals,
+  createUserAbortError,
+  isAbortError,
+  postGeminiGenerateContent,
+  sleepAbortable,
+} from './geminiClient'
 import { isOfficialOpenAI, transcribeWithOpenAI } from './openaiTranscription'
 import { extractClips, splitAudio } from '../utils/audioSplit'
 import type { CaseItem } from '../utils/cases'
@@ -76,7 +86,7 @@ const TRANSCRIPT_CHARS = 200_000
 const SELF_HOSTED_TRANSCRIPT_CHARS = 20_000
 
 /** The whole transcript, or notes on every part of it when the model could not take it in one go. */
-async function fitTranscript(settings: AISettings, lines: string[]): Promise<string> {
+async function fitTranscript(settings: AISettings, lines: string[], signal?: AbortSignal): Promise<string> {
   const selfHosted = settings.provider !== 'gemini' && !isOfficialOpenAI(settings.openaiBaseUrl || 'https://api.openai.com/v1')
   const limit = selfHosted ? SELF_HOSTED_TRANSCRIPT_CHARS : TRANSCRIPT_CHARS
   const full = lines.join('\n')
@@ -89,9 +99,12 @@ async function fitTranscript(settings: AISettings, lines: string[]): Promise<str
   }
   const notes: string[] = []
   for (const [i, part] of parts.entries()) {
+    if (signal?.aborted) throw createUserAbortError()
     const raw = await callLLMText(
       settings,
-      `以下是會議逐字稿的第 ${i + 1}／${parts.length} 部分。請依時間順序整理成重點，保留時間、發言人、數字、頁碼、法規名稱、決議與承諾事項，不要加入原文沒有的內容。請嚴格回傳 JSON：{"notes":"每行一項重點，行首保留時間"}\n\n${part}`
+      `以下是會議逐字稿的第 ${i + 1}／${parts.length} 部分。請依時間順序整理成重點，保留時間、發言人、數字、頁碼、法規名稱、決議與承諾事項，不要加入原文沒有的內容。請嚴格回傳 JSON：{"notes":"每行一項重點，行首保留時間"}\n\n${part}`,
+      true,
+      signal
     )
     const { notes: text } = safeParseJson<{ notes?: string }>(raw)
     if (!text) throw new Error(`第 ${i + 1} 部分逐字稿整理失敗，請再試一次`)
@@ -110,11 +123,14 @@ export function hasConfiguredAIKey(settings: AISettings): boolean {
 }
 
 const DEFAULT_OPENAI_MODEL = 'gpt-6-luna'
+const OPENAI_TEXT_TIMEOUT_MS = 180_000
+
 export async function fetchAvailableGeminiModels(apiKey: string): Promise<string[]> {
   const trimmed = apiKey.trim()
   if (!trimmed) throw new Error('請先填入 Gemini API Key')
   const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
     headers: { 'x-goog-api-key': trimmed },
+    signal: AbortSignal.timeout(30_000),
   })
   if (!res.ok) {
     const errText = await res.text()
@@ -132,7 +148,9 @@ export async function fetchAvailableGeminiModels(apiKey: string): Promise<string
 async function callGeminiText(
   settings: AISettings,
   prompt: string,
-  jsonMode = true
+  jsonMode = true,
+  signal?: AbortSignal,
+  responseSchema?: Record<string, unknown>
 ): Promise<string> {
   const apiKey = settings.geminiApiKey.trim()
   if (!apiKey) throw new Error('尚未設定 Gemini API Key，請先至「設定與詞庫」填入。')
@@ -143,10 +161,11 @@ async function callGeminiText(
     generationConfig: {
       temperature: 0.2,
       ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+      ...(jsonMode && responseSchema ? { responseSchema } : {}),
     },
   }
 
-  const res = await postGeminiGenerateContent(apiKey, model, body, 'Gemini API 呼叫失敗')
+  const res = await postGeminiGenerateContent(apiKey, model, body, 'Gemini API 呼叫失敗', { signal })
 
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
@@ -159,8 +178,10 @@ async function callGeminiText(
 async function callOpenAICompatibleText(
   settings: AISettings,
   prompt: string,
-  jsonMode = true
+  jsonMode = true,
+  signal?: AbortSignal
 ): Promise<string> {
+  if (signal?.aborted) throw createUserAbortError()
   const baseUrl = (settings.openaiBaseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')
   const apiKey = settings.openaiApiKey.trim()
   const model = settings.openaiModel || DEFAULT_OPENAI_MODEL
@@ -183,12 +204,31 @@ async function callOpenAICompatibleText(
     ...(isOfficialOpenAI(baseUrl) ? {} : { temperature: 0.2 }),
     ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
   }
-  const send = (payload: Record<string, unknown>) =>
-    fetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(payload) })
+  const send = async (payload: Record<string, unknown>) => {
+    try {
+      return await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: combineSignals(OPENAI_TEXT_TIMEOUT_MS, signal),
+      })
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) throw createUserAbortError()
+      if (err instanceof DOMException && err.name === 'TimeoutError') {
+        throw new Error('OpenAI 相容 API 回應逾時，請稍後重試。')
+      }
+      throw err
+    }
+  }
 
   let res = await send({ ...body, ...tuning })
   // Optional parameters differ between models; the prompt alone already asks for JSON
   if (res.status === 400) res = await send(body)
+  // Retry once on transient rate limit / overload
+  if (res.status === 429 || res.status === 503) {
+    await sleepAbortable(4_000, signal)
+    res = await send({ ...body, ...tuning })
+  }
 
   if (!res.ok) {
     const errText = await res.text()
@@ -203,11 +243,17 @@ async function callOpenAICompatibleText(
   return text
 }
 
-async function callLLMText(settings: AISettings, prompt: string, jsonMode = true): Promise<string> {
+async function callLLMText(
+  settings: AISettings,
+  prompt: string,
+  jsonMode = true,
+  signal?: AbortSignal,
+  responseSchema?: Record<string, unknown>
+): Promise<string> {
   if (settings.provider === 'gemini') {
-    return callGeminiText(settings, prompt, jsonMode)
+    return callGeminiText(settings, prompt, jsonMode, signal, responseSchema)
   }
-  return callOpenAICompatibleText(settings, prompt, jsonMode)
+  return callOpenAICompatibleText(settings, prompt, jsonMode, signal)
 }
 
 export async function testAIConnection(settings: AISettings): Promise<string> {
@@ -233,14 +279,19 @@ function blobToBase64(blob: Blob): Promise<string> {
   })
 }
 
+// Gemini resumable upload chunk granularity (8 MB, must be multiple of 8 MB except final chunk)
+const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+
 async function uploadToGeminiFilesAPI(
   apiKey: string,
   file: Blob,
   mimeType: string,
   displayName: string,
-  onProgress?: AudioProgressCallback
+  onProgress?: AudioProgressCallback,
+  signal?: AbortSignal
 ): Promise<{ uri: string; name: string }> {
-  onProgress?.('建立大型音檔上傳通道（支援最高 2GB）...', 15)
+  if (signal?.aborted) throw createUserAbortError()
+  onProgress?.('建立大型檔案上傳通道（支援最高 2GB）...', 15)
   const startRes = await fetch(
     'https://generativelanguage.googleapis.com/upload/v1beta/files',
     {
@@ -254,6 +305,7 @@ async function uploadToGeminiFilesAPI(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ file: { display_name: displayName } }),
+      signal: combineSignals(60_000, signal),
     }
   )
 
@@ -267,23 +319,49 @@ async function uploadToGeminiFilesAPI(
     throw new Error('Gemini API 未回傳上傳網址（請檢查網路或 API Key 權限）')
   }
 
-  onProgress?.('正在上傳完整音檔至 Gemini 進行長時數分析...', 38)
-  const uploadRes = await fetch(uploadUrl, {
-    method: 'POST',
-    headers: {
-      'X-Goog-Upload-Offset': '0',
-      'X-Goog-Upload-Command': 'upload, finalize',
-      'Content-Type': mimeType,
-    },
-    body: file,
-  })
+  // Upload in 8 MB chunks so users get real progress feedback and fast cancellation
+  let offset = 0
+  let finalRes: Response | null = null
+  const totalBytes = Math.max(1, file.size)
 
-  if (!uploadRes.ok) {
-    const errText = await uploadRes.text()
-    throw new Error(`上傳音檔失敗 (${uploadRes.status})：${errText.slice(0, 200)}`)
+  while (offset < file.size || (file.size === 0 && !finalRes)) {
+    if (signal?.aborted) throw createUserAbortError()
+    const end = Math.min(file.size, offset + UPLOAD_CHUNK_BYTES)
+    const isLast = end >= file.size
+    const chunk = file.size > UPLOAD_CHUNK_BYTES ? file.slice(offset, end) : file
+    const pct = 18 + Math.round((offset / totalBytes) * 30)
+    onProgress?.(
+      file.size > UPLOAD_CHUNK_BYTES
+        ? `上傳檔案至 Gemini（${Math.round((offset / totalBytes) * 100)}%）...`
+        : '正在上傳完整檔案至 Gemini 進行長時數分析...',
+      pct
+    )
+
+    const res = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        'X-Goog-Upload-Offset': String(offset),
+        'X-Goog-Upload-Command': isLast ? 'upload, finalize' : 'upload',
+        'Content-Type': mimeType,
+      },
+      body: chunk,
+      signal: combineSignals(180_000, signal),
+    })
+
+    if (!res.ok) {
+      const errText = await res.text()
+      throw new Error(`上傳檔案失敗 (${res.status})：${errText.slice(0, 200)}`)
+    }
+    offset = end
+    if (isLast) {
+      finalRes = res
+      break
+    }
   }
 
-  const uploadJson = (await uploadRes.json()) as {
+  if (!finalRes) throw new Error('上傳未完成')
+
+  const uploadJson = (await finalRes.json()) as {
     file?: { uri?: string; name?: string; state?: string }
   }
   const fileUri = uploadJson.file?.uri
@@ -296,11 +374,12 @@ async function uploadToGeminiFilesAPI(
   let state = uploadJson.file?.state || 'PROCESSING'
   let attempts = 0
   while (state === 'PROCESSING' && attempts < 150) {
-    onProgress?.('雲端 AI 正在解碼音訊軌...', Math.min(62, 45 + attempts))
-    await new Promise((r) => setTimeout(r, 2000))
+    if (signal?.aborted) throw createUserAbortError()
+    onProgress?.('雲端 AI 正在解碼檔案...', Math.min(62, 48 + attempts))
+    await sleepAbortable(2000, signal)
     const statusRes = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/${fileName}`,
-      { headers: { 'x-goog-api-key': apiKey } }
+      { headers: { 'x-goog-api-key': apiKey }, signal: combineSignals(30_000, signal) }
     )
     if (statusRes.ok) {
       const statusData = (await statusRes.json()) as { state?: string }
@@ -310,11 +389,11 @@ async function uploadToGeminiFilesAPI(
   }
 
   if (state === 'FAILED') {
-    throw new Error('音檔雲端解碼失敗，請確認檔案未損毀或轉存為 m4a / mp3 / wav 後再試。')
+    throw new Error('檔案雲端解碼失敗，請確認檔案未損毀或轉存為 m4a / mp3 / wav / pdf 後再試。')
   }
 
   if (state === 'PROCESSING') {
-    throw new Error('雲端解碼音檔逾時，請稍後再試。')
+    throw new Error('雲端解碼檔案逾時，請稍後再試。')
   }
 
   return { uri: fileUri, name: fileName }
@@ -390,27 +469,73 @@ const PIECE_SEC = 5 * 60
 const MAX_SPLIT_BYTES = 60 * 1024 * 1024
 /** Pieces already transcribed, so trying the same file again only sends what failed. */
 const finishedPieces = new WeakMap<Blob, Set<number>>()
+const unfinishedSegmentIds = new Set<string>()
 
 const REFINE_BATCH_CHARS = 6000
 
-/**
- * Asks for the transcript in as many passes as needed. When a reply hits the
- * model's output limit, the finished entries are kept and the next pass
- * continues from the last timestamp.
- */
+async function loadFinishedPieces(file: Blob, segmentId?: string): Promise<Set<number>> {
+  const mem = finishedPieces.get(file)
+  if (mem) return new Set(mem)
+  if (segmentId) {
+    try {
+      const rec = await db.transcriptionProgress.get(segmentId)
+      if (rec?.finishedPieces?.length) {
+        unfinishedSegmentIds.add(segmentId)
+        return new Set(rec.finishedPieces)
+      }
+    } catch {
+      // IndexedDB may be unavailable in unit tests
+    }
+  }
+  return new Set<number>()
+}
+
+async function saveFinishedPieces(file: Blob, finished: Set<number>, segmentId?: string): Promise<void> {
+  if (finished.size) {
+    finishedPieces.set(file, finished)
+    if (segmentId) {
+      unfinishedSegmentIds.add(segmentId)
+      await db.transcriptionProgress
+        .put({ segmentId, finishedPieces: [...finished], updatedAt: Date.now() })
+        .catch(() => {})
+    }
+  }
+}
+
+async function clearFinishedPieces(file: Blob, segmentId?: string): Promise<void> {
+  finishedPieces.delete(file)
+  if (segmentId) {
+    unfinishedSegmentIds.delete(segmentId)
+    await db.transcriptionProgress.delete(segmentId).catch(() => {})
+  }
+}
+
+export async function hydrateUnfinishedSegmentIds(): Promise<Set<string>> {
+  try {
+    const rows = await db.transcriptionProgress.toArray()
+    unfinishedSegmentIds.clear()
+    for (const r of rows) if (r.finishedPieces.length) unfinishedSegmentIds.add(r.segmentId)
+  } catch {
+    // ignore
+  }
+  return new Set(unfinishedSegmentIds)
+}
+
 /** True when the next run only fills in the pieces that failed. */
-export function hasUnfinishedPieces(file: Blob): boolean {
-  return finishedPieces.has(file)
+export function hasUnfinishedPieces(file: Blob, segmentId?: string): boolean {
+  return finishedPieces.has(file) || Boolean(segmentId && unfinishedSegmentIds.has(segmentId))
 }
 
 async function transcribeInPasses(
   requestPass: (resumeFromSec: number | null) => Promise<string>,
-  onPass?: (reachedSec: number) => void
+  onPass?: (reachedSec: number) => void,
+  signal?: AbortSignal
 ): Promise<{ entries: RawTranscriptEntry[]; incomplete: boolean }> {
   const entries: RawTranscriptEntry[] = []
   let resumeFrom: number | null = null
 
   for (let pass = 0; pass < MAX_TRANSCRIPT_PASSES; pass += 1) {
+    if (signal?.aborted) throw createUserAbortError()
     let batch: RawTranscriptEntry[]
     let truncated: boolean
     try {
@@ -418,6 +543,7 @@ async function transcribeInPasses(
       batch = (parsed.value.transcript || []).filter((t) => t?.text)
       truncated = parsed.truncated
     } catch (err) {
+      if (isAbortError(err)) throw err
       if (!entries.length) throw err
       return { entries, incomplete: true }
     }
@@ -449,7 +575,7 @@ export interface SpeakerMark {
   role: SpeakerRole
 }
 
-/** Transcribes ~45 s of the running meeting from the audio itself, plus any new questions in it. */
+/** Transcribes ~45 s of the running meeting from the audio itself, plus any new questions in it. Supports both Gemini and OpenAI-compatible / self-hosted servers. */
 export async function transcribeLiveWindow(params: {
   audio: Blob
   startSec: number
@@ -460,8 +586,6 @@ export async function transcribeLiveWindow(params: {
   speakerMarks: SpeakerMark[]
 }): Promise<{ entries: TranscriptEntry[]; questions: CommitteeQuestion[] }> {
   const { audio, startSec, endSec, meeting, settings, glossary, speakerMarks } = params
-  const apiKey = settings.geminiApiKey.trim()
-  if (!apiKey) throw new Error('尚未設定 Gemini API Key')
   const wantQuestions = meeting.roleMode !== 'reviewer'
 
   const before = meeting.transcript
@@ -489,6 +613,92 @@ ${known || '（尚無）'}${buildReferencePrompt(meeting.referenceDocs, `${befor
     { "timestampSec": 0, "speaker": "發言人", "category": "數據核對|法規更新|章節缺漏|評分修正|經費期程|政策方向|現場協調|一般意見", "pageRef": "", "regulationRef": "", "questionText": "具體意見或提問", "sourceQuote": "上面 transcript 中的原話，一字不改抄錄 10～40 字", "teamHint": "", "spokenReplyDraft": "2-4 句口頭回覆", "formalResponse": "以『遵照辦理。』或『敬悉。』開頭" }
   ]`
     : ''
+
+  const clamp = (sec: unknown) => Math.min(Math.max(0, Number(sec) || 0), endSec - startSec)
+
+  if (settings.provider !== 'gemini') {
+    const baseUrl = (settings.openaiBaseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')
+    const apiKey = settings.openaiApiKey.trim()
+    if (!apiKey && !baseUrl.includes('localhost')) {
+      throw new Error('尚未設定 OpenAI 相容 API Key')
+    }
+    const speech = await transcribeWithOpenAI({
+      baseUrl,
+      apiKey,
+      file: audio,
+      fileName: 'live-window.wav',
+      meetingTitle: meeting.title,
+      glossary,
+    })
+    if (!speech.lines.length) return { entries: [], questions: [] }
+    const rawLines = speech.lines.map((l) => `[${Math.round(clamp(l.timestampSec))}] ${l.text}`).join('\n')
+    const refinePrompt = `你是台灣公部門與工程顧問會議的即時聽打員。以下是進行中會議「${meeting.title}」剛辨識出的一小段語音文字。
+1. 請修正錯字與標點（繁體中文台灣用語），依發言人分段；timestampSec 以這段開頭為 0。
+${questionRule}
+${buildParticipantsPrompt(meeting.participants, meeting.expectedParticipantCount)}${buildGlossaryPrompt(glossary)}
+【操作者點選的發言人（秒數，僅供參考）】
+${marks || '（無）'}
+【操作者同時輸入的筆記】
+${notes || '（無）'}
+【前文（僅供銜接，請勿重複輸出）】
+${before || '（無）'}
+【本段語音辨識文字】
+${rawLines}
+
+請嚴格回傳 JSON：
+{
+  "transcript": [
+    { "timestampSec": 0, "speaker": "發言人", "role": "審查委員|主席／長官|業務單位|我方團隊|團隊旁白|未指定", "text": "逐字內容" }
+  ]${questionFormat}
+}`
+    try {
+      const raw = await callOpenAICompatibleText(settings, refinePrompt, true)
+      const { value } = parseModelJson<{
+        transcript?: RawTranscriptEntry[]
+        newQuestions?: AudioAnalysisPayload['questions']
+      }>(raw)
+      const lines = (value.transcript || [])
+        .filter((t) => t?.text?.trim())
+        .map((t) => ({ ...t, timestampSec: clamp(t.timestampSec) }))
+      const { questions } = mapAnalysisToRecords(
+        {
+          questions: wantQuestions
+            ? (value.newQuestions || [])
+                .filter((q) => q?.questionText?.trim())
+                .map((q) => ({ ...q, timestampSec: startSec + clamp(q.timestampSec) }))
+            : [],
+        },
+        glossary
+      )
+      return {
+        entries: toTranscriptEntries(
+          lines.length
+            ? lines
+            : speech.lines.map((l) => ({
+                timestampSec: clamp(l.timestampSec),
+                speaker: speakerMarks[0]?.name || '發言人',
+                role: speakerMarks[0]?.role || '未指定',
+                text: l.text,
+              })),
+          startSec,
+          glossary,
+          lines.length > 0
+        ),
+        questions,
+      }
+    } catch {
+      const fallbackEntries = speech.lines.map((l) => ({
+        timestampSec: clamp(l.timestampSec),
+        speaker: speakerMarks[0]?.name || '發言人',
+        role: speakerMarks[0]?.role || '未指定',
+        text: l.text,
+      }))
+      return { entries: toTranscriptEntries(fallbackEntries, startSec, glossary, false), questions: [] }
+    }
+  }
+
+  const apiKey = settings.geminiApiKey.trim()
+  if (!apiKey) throw new Error('尚未設定 Gemini API Key')
 
   const prompt = `你是台灣公部門與工程顧問會議的即時聽打員。附檔是進行中會議「${meeting.title}」的一小段錄音，收音可能較遠或較小聲。
 1. 只根據聲音逐字轉譯為繁體中文（台灣用語），加上標點，依發言人換段。聽不清楚的地方寫「（聽不清楚）」，不可猜測或補寫；沒有人說話就回傳空陣列。
@@ -534,7 +744,6 @@ ${before || '（無）'}
     newQuestions?: AudioAnalysisPayload['questions']
   }>(raw)
 
-  const clamp = (sec: unknown) => Math.min(Math.max(0, Number(sec) || 0), endSec - startSec)
   const lines = (value.transcript || [])
     .filter((t) => t?.text?.trim())
     .map((t) => ({ ...t, timestampSec: clamp(t.timestampSec) }))
@@ -571,6 +780,7 @@ function toTranscriptEntries(
 export async function transcribeAndAnalyzeAudioFile(params: {
   file: Blob
   fileName: string
+  segmentId?: string
   offsetSec?: number
   settings: AISettings
   glossary: GlossaryTerm[]
@@ -580,6 +790,7 @@ export async function transcribeAndAnalyzeAudioFile(params: {
   expectedParticipantCount?: number
   existingQuestions?: CommitteeQuestion[]
   onProgress?: AudioProgressCallback
+  signal?: AbortSignal
   /** Called as soon as the transcript exists, so it survives a failure in the later analysis. */
   onTranscript: (entries: TranscriptEntry[], covered: Array<{ startSec: number; endSec: number }>) => void
 }): Promise<{
@@ -587,7 +798,8 @@ export async function transcribeAndAnalyzeAudioFile(params: {
   summaryPatch: Partial<MeetingSummary>
   warnings: string[]
 }> {
-  const { file, fileName, offsetSec = 0, settings, glossary, referenceDocs, meetingTitle, onProgress } = params
+  const { file, fileName, segmentId, offsetSec = 0, settings, glossary, referenceDocs, meetingTitle, onProgress, signal } = params
+  if (signal?.aborted) throw createUserAbortError()
   const mimeType = geminiAudioMimeType(resolveAudioMimeType(file, fileName))
   const context = `${buildParticipantsPrompt(params.participants, params.expectedParticipantCount)}${buildGlossaryPrompt(glossary)}`
   const warnings: string[] = []
@@ -612,55 +824,60 @@ ${context}
     const requestOptions: GeminiRequestOptions = {
       rounds: 5,
       onWait: (sec) => onProgress?.(`AI 伺服器忙碌，${sec} 秒後自動重試...`, 60),
+      signal,
     }
     const transcribeAudio = (
       audioPart: Record<string, unknown>,
       previous: RawTranscriptEntry[],
       onPass?: (reachedSec: number) => void
     ) =>
-      transcribeInPasses(async (resumeFrom) => {
-        const resumeRule =
-          resumeFrom === null
-            ? '請從頭到尾完整轉譯，不要省略或摘要。沒有人說話就回傳空陣列。'
-            : `前段已完成。請只轉譯音檔第 ${resumeFrom} 秒（${formatTimecode(resumeFrom)}）之後的內容直到結尾，timestampSec 仍以整個音檔開頭為 0 計算。`
-        const continuity = previous.length
-          ? `\n【前一段的結尾（僅供銜接與沿用相同的發言人名稱，請勿重複輸出）】\n已出現的發言人：${[...new Set(previous.map((t) => `${t.speaker}(${t.role})`))].join('、')}\n${previous
-              .slice(-8)
-              .map((t) => `${t.speaker}: ${t.text}`)
-              .join('\n')}\n`
-          : ''
-        const res = await postGeminiGenerateContent(
-          apiKey,
-          model,
-          {
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  audioPart,
-                  {
-                    text: `你是台灣資深公共工程／交通／城鄉規劃顧問的審查會議秘書。請聆聽會議錄音（會議名稱：「${meetingTitle}」），辨識不同人聲並輸出逐字稿（繁體中文台灣用語）。\n${resumeRule}\n${continuity}${transcriptRules}`,
-                  },
-                ],
-              },
-            ],
-            generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
-          },
-          '音訊轉譯',
-          requestOptions
-        )
-        const data = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-        }
-        return data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
-      }, onPass)
+      transcribeInPasses(
+        async (resumeFrom) => {
+          const resumeRule =
+            resumeFrom === null
+              ? '請從頭到尾完整轉譯，不要省略或摘要。沒有人說話就回傳空陣列。'
+              : `前段已完成。請只轉譯音檔第 ${resumeFrom} 秒（${formatTimecode(resumeFrom)}）之後的內容直到結尾，timestampSec 仍以整個音檔開頭為 0 計算。`
+          const continuity = previous.length
+            ? `\n【前一段的結尾（僅供銜接與沿用相同的發言人名稱，請勿重複輸出）】\n已出現的發言人：${[...new Set(previous.map((t) => `${t.speaker}(${t.role})`))].join('、')}\n${previous
+                .slice(-8)
+                .map((t) => `${t.speaker}: ${t.text}`)
+                .join('\n')}\n`
+            : ''
+          const res = await postGeminiGenerateContent(
+            apiKey,
+            model,
+            {
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    audioPart,
+                    {
+                      text: `你是台灣資深公共工程／交通／城鄉規劃顧問的審查會議秘書。請聆聽會議錄音（會議名稱：「${meetingTitle}」），辨識不同人聲並輸出逐字稿（繁體中文台灣用語）。\n${resumeRule}\n${continuity}${transcriptRules}`,
+                    },
+                  ],
+                },
+              ],
+              generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
+            },
+            '音訊轉譯',
+            requestOptions
+          )
+          const data = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+          }
+          return data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+        },
+        onPass,
+        signal
+      )
 
     onProgress?.('準備音檔...', 10)
     const pieces = file.size <= MAX_SPLIT_BYTES ? await splitAudio(file, PIECE_SEC) : null
 
     if (pieces && pieces.length > 1) {
       // Short requests are far less likely to be refused, and one failure costs minutes instead of the meeting
-      const finished = finishedPieces.get(file) ?? new Set<number>()
+      const finished = await loadFinishedPieces(file, segmentId)
       const entries: RawTranscriptEntry[] = []
       const missing: string[] = []
       covered = []
@@ -668,6 +885,13 @@ ${context}
       let lastError: unknown
 
       for (const [i, piece] of pieces.entries()) {
+        if (signal?.aborted) {
+          await saveFinishedPieces(file, finished, segmentId)
+          if (entries.length) {
+            params.onTranscript(toTranscriptEntries(entries, offsetSec, glossary, true), covered)
+          }
+          throw createUserAbortError()
+        }
         if (finished.has(i)) continue
         const range = `${formatTimecode(piece.startSec)}–${formatTimecode(piece.endSec)}`
         // The service is down for good; waiting through every remaining piece would not help
@@ -679,7 +903,7 @@ ${context}
         try {
           const part = { inlineData: { mimeType: 'audio/wav', data: await blobToBase64(piece.blob) } }
           const result = await transcribeAudio(part, entries).catch((err) => {
-            if (err instanceof AIServiceError) throw err
+            if (isAbortError(err) || err instanceof AIServiceError) throw err
             // An unreadable reply is usually fine the second time
             return transcribeAudio(part, entries)
           })
@@ -697,7 +921,15 @@ ${context}
           entries.push(...lines)
           covered.push({ startSec: offsetSec + piece.startSec, endSec: offsetSec + piece.endSec })
           finished.add(i)
+          await saveFinishedPieces(file, finished, segmentId)
         } catch (err) {
+          if (isAbortError(err)) {
+            await saveFinishedPieces(file, finished, segmentId)
+            if (entries.length) {
+              params.onTranscript(toTranscriptEntries(entries, offsetSec, glossary, true), covered)
+            }
+            throw err
+          }
           if (err instanceof AIServiceError) failuresInRow += 1
           lastError = err
           missing.push(range)
@@ -705,15 +937,17 @@ ${context}
       }
 
       if (missing.length) {
-        if (finished.size) finishedPieces.set(file, finished)
+        await saveFinishedPieces(file, finished, segmentId)
         if (!covered.length) {
           const reason = lastError instanceof Error ? lastError.message : 'AI 回覆不完整'
           throw new Error(`${reason}。已自動重試並換過其他模型，請幾分鐘後再按一次。`)
         }
         warnings.push(
-          `有 ${missing.length} 段尚未轉譯：${missing.join('、')}。其餘已保留；再按一次「AI 完整轉譯」只會補這幾段（請勿先重新整理頁面）。`
+          `有 ${missing.length} 段尚未轉譯：${missing.join('、')}。其餘已保留並記錄進度；再按一次「AI 完整轉譯」只會補這幾段（即使重新整理頁面也支援續傳）。`
         )
-      } else finishedPieces.delete(file)
+      } else {
+        await clearFinishedPieces(file, segmentId)
+      }
       transcript = toTranscriptEntries(entries, offsetSec, glossary, true)
     } else {
       let audioPart: Record<string, unknown>
@@ -724,7 +958,7 @@ ${context}
         onProgress?.('編碼音訊檔案...', 25)
         audioPart = { inlineData: { mimeType, data: await blobToBase64(file) } }
       } else {
-        const uploaded = await uploadToGeminiFilesAPI(apiKey, file, mimeType, fileName, onProgress)
+        const uploaded = await uploadToGeminiFilesAPI(apiKey, file, mimeType, fileName, onProgress, signal)
         uploadedFileName = uploaded.name
         audioPart = { fileData: { mimeType, fileUri: uploaded.uri } }
       }
@@ -756,6 +990,7 @@ ${context}
       fileName,
       meetingTitle,
       glossary,
+      signal,
       onProgress: (done, total) =>
         onProgress?.(`語音轉譯中 (${done}/${total})...`, 15 + Math.round((done / total) * 30)),
     })
@@ -776,6 +1011,7 @@ ${context}
     transcript = []
     let unrefined = 0
     for (const [i, batch] of batches.entries()) {
+      if (signal?.aborted) throw createUserAbortError()
       onProgress?.(`AI 精修逐字稿 (${i + 1}/${batches.length})...`, 45 + Math.round((i / batches.length) * 25))
       const lines = batch.map((t) => `[${Math.round(t.timestampSec)}] ${t.text}`).join('\n')
       let refined: RawTranscriptEntry[] | null = null
@@ -783,11 +1019,14 @@ ${context}
         const { value, truncated } = parseModelJson<{ transcript?: RawTranscriptEntry[] }>(
           await callOpenAICompatibleText(
             settings,
-            `請為會議「${meetingTitle}」的語音辨識結果修正錯字與標點，統一為繁體中文，並判斷發言人。不要省略或摘要。每行開頭的數字是該行起始的 timestampSec；一行內有多人發言時請依發言人拆開，並依順序估計時間。\n${transcriptRules}\n\n【語音辨識內容】\n${lines}`
+            `請為會議「${meetingTitle}」的語音辨識結果修正錯字與標點，統一為繁體中文，並判斷發言人。不要省略或摘要。每行開頭的數字是該行起始的 timestampSec；一行內有多人發言時請依發言人拆開，並依順序估計時間。\n${transcriptRules}\n\n【語音辨識內容】\n${lines}`,
+            true,
+            signal
           )
         )
         if (!truncated && value.transcript?.length) refined = value.transcript
-      } catch {
+      } catch (err) {
+        if (isAbortError(err)) throw err
         // The raw recognition text is kept below
       }
       if (!refined) unrefined += 1
@@ -809,11 +1048,14 @@ ${context}
     ]
   )
 
+  if (signal?.aborted) throw createUserAbortError()
   onProgress?.('AI 正在抽取委員意見、回覆草稿與會議重點...', 82)
   try {
-    const transcriptLines = transcript
-      .map((t) => `[${t.timestampSec}] ${t.speaker}(${t.role}): ${t.text}`)
-      .join('\n')
+    const transcriptLines = await fitTranscript(
+      settings,
+      transcript.map((t) => `[${t.timestampSec}] ${t.speaker}(${t.role}): ${t.text}`),
+      signal
+    )
     const raw = await callLLMText(
       settings,
       `你是台灣資深公共工程／交通／城鄉規劃顧問的審查會議秘書。請閱讀會議「${meetingTitle}」的逐字稿（每行開頭的數字是 timestampSec），輸出結構化 JSON（繁體中文台灣用語）。
@@ -849,12 +1091,15 @@ ${context}${buildReferencePrompt(referenceDocs, transcriptLines)}
 }
 
 【會議逐字稿】
-${transcriptLines}`
+${transcriptLines}`,
+      true,
+      signal
     )
     const { value, truncated } = parseModelJson<AudioAnalysisPayload>(raw)
     if (truncated) warnings.push('委員意見較多，AI 回覆未完整，請對照逐字稿檢查是否有遺漏。')
     return { ...mapAnalysisToRecords(value, glossary), warnings }
   } catch (err) {
+    if (isAbortError(err)) throw err
     const reason = err instanceof Error ? err.message : '未知錯誤'
     warnings.push(`委員意見與摘要未能產生（${reason}），可稍後在「會議現場」重新抓取提問。`)
     return { questions: [], summaryPatch: {}, warnings }
@@ -910,12 +1155,13 @@ export async function extractQuestionsFromLiveTranscript(params: {
   meeting: Meeting
   settings: AISettings
   glossary: GlossaryTerm[]
+  signal?: AbortSignal
 }): Promise<{
   refinedEntries?: Array<{ id: string; text: string; role: SpeakerRole; speaker: string }>
   newQuestions: CommitteeQuestion[]
   usedLocalFallback: boolean
 }> {
-  const { meeting, settings, glossary } = params
+  const { meeting, settings, glossary, signal } = params
   if (!meeting.transcript.length) {
     return { newQuestions: [], usedLocalFallback: true }
   }
@@ -928,9 +1174,14 @@ export async function extractQuestionsFromLiveTranscript(params: {
   }
 
   // Already refined entries are context only: echoing hours of text back would hit the output limit
-  const transcriptBlock = meeting.transcript
-    .map((t) => `{"id":"${t.id}","time":"${formatTimecode(t.timestampSec)}","sec":${t.timestampSec},"speaker":"${t.speaker}","role":"${t.role}","refined":${Boolean(t.isRefined)},"text":${JSON.stringify(t.text)}}`)
-    .join('\n')
+  const transcriptBlock = await fitTranscript(
+    settings,
+    meeting.transcript.map(
+      (t) =>
+        `{"id":"${t.id}","time":"${formatTimecode(t.timestampSec)}","sec":${t.timestampSec},"speaker":"${t.speaker}","role":"${t.role}","refined":${Boolean(t.isRefined)},"text":${JSON.stringify(t.text)}}`
+    ),
+    signal
+  )
 
   const existingSummary = meeting.questions
     .map((q) => `#${q.orderNo} (${q.speaker}): ${q.questionText}`)
@@ -969,7 +1220,7 @@ ${transcriptBlock}
   ]
 }`
 
-  const raw = await callLLMText(settings, prompt, true)
+  const raw = await callLLMText(settings, prompt, true, signal)
   const parsed = safeParseJson<{
     refinedEntries?: Array<{ id: string; text: string; role: SpeakerRole; speaker: string }>
     newQuestions?: Array<Partial<CommitteeQuestion>>
@@ -1101,7 +1352,14 @@ ${recentContext || '（無）'}
   "formalResponse": "..."
 }`
 
-  const raw = await callLLMText(settings, prompt, true)
+  const raw = await callLLMText(settings, prompt, true, undefined, {
+    type: 'OBJECT',
+    properties: {
+      spokenReplyDraft: { type: 'STRING' },
+      formalResponse: { type: 'STRING' },
+    },
+    required: ['spokenReplyDraft', 'formalResponse'],
+  })
   const parsed = safeParseJson<{ spokenReplyDraft?: string; formalResponse?: string }>(raw)
   return {
     spokenReplyDraft: parsed.spokenReplyDraft || question.spokenReplyDraft,
@@ -1114,8 +1372,9 @@ export async function generateFullMeetingSummary(params: {
   meeting: Meeting
   settings: AISettings
   glossary: GlossaryTerm[]
+  signal?: AbortSignal
 }): Promise<{ summary: MeetingSummary; usedLocalFallback: boolean }> {
-  const { meeting, settings, glossary } = params
+  const { meeting, settings, glossary, signal } = params
 
   if (!hasConfiguredAIKey(settings)) {
     const pendingCount = meeting.questions.filter((q) => q.status !== 'answered').length
@@ -1147,7 +1406,8 @@ export async function generateFullMeetingSummary(params: {
 
   const transcriptBlock = await fitTranscript(
     settings,
-    meeting.transcript.map((t) => `[${formatTimecode(t.timestampSec)}] ${t.speaker}(${t.role}): ${t.text}`)
+    meeting.transcript.map((t) => `[${formatTimecode(t.timestampSec)}] ${t.speaker}(${t.role}): ${t.text}`),
+    signal
   )
 
   const questionsBlock = meeting.questions
@@ -1178,7 +1438,7 @@ ${transcriptBlock || '（尚無）'}
   ]
 }`
 
-  const raw = await callLLMText(settings, prompt, true)
+  const raw = await callLLMText(settings, prompt, true, signal)
   const parsed = safeParseJson<{
     executiveSummary?: string
     keyDecisions?: RawDecision[]
@@ -1245,15 +1505,27 @@ interface ReviewerAIResponse {
   }>
 }
 
+// Reuse uploaded PDF URIs across digest / pre-review / live cross-check within a session (Gemini keeps files 48 h)
+const PDF_URI_TTL_MS = 46 * 60 * 60 * 1000
+const uploadedPdfCache = new Map<string, { uri: string; name: string; expiresAt: number }>()
+
+/** Deletes all session-cached Gemini Files API uploads (e.g., when clearing sensitive data or switching keys). */
+export function clearCachedGeminiFiles(apiKey: string): void {
+  const names = [...uploadedPdfCache.values()].map((v) => v.name)
+  uploadedPdfCache.clear()
+  if (apiKey.trim() && names.length) cleanupGeminiFiles(apiKey.trim(), names)
+}
+
 async function prepareReferencePartsForGemini(
   apiKey: string,
   referenceFiles: ReferenceFileRecord[],
-  onProgress?: AudioProgressCallback
-): Promise<{ parts: Array<Record<string, unknown>>; uploadedFileNames: string[] }> {
+  onProgress?: AudioProgressCallback,
+  signal?: AbortSignal
+): Promise<{ parts: Array<Record<string, unknown>> }> {
   const parts: Array<Record<string, unknown>> = []
-  const uploadedFileNames: string[] = []
 
   for (let i = 0; i < referenceFiles.length; i += 1) {
+    if (signal?.aborted) throw createUserAbortError()
     const rf = referenceFiles[i]
     const mime = rf.mimeType || 'application/pdf'
     const progressBase = 15 + Math.round((i / Math.max(1, referenceFiles.length)) * 40)
@@ -1263,14 +1535,21 @@ async function prepareReferencePartsForGemini(
       const base64 = await blobToBase64(rf.blob)
       parts.push({ inlineData: { mimeType: mime, data: base64 } })
     } else {
-      onProgress?.(`上傳大型 PDF (${i + 1}/${referenceFiles.length})：${rf.fileName}...`, progressBase)
-      const uploaded = await uploadToGeminiFilesAPI(apiKey, rf.blob, mime, rf.fileName, onProgress)
-      uploadedFileNames.push(uploaded.name)
-      parts.push({ fileData: { mimeType: mime, fileUri: uploaded.uri } })
+      const cacheKey = `${apiKey.slice(-6)}:${rf.id}:${rf.sizeBytes}`
+      const cached = uploadedPdfCache.get(cacheKey)
+      if (cached && cached.expiresAt > Date.now()) {
+        onProgress?.(`沿用已上傳的 PDF (${i + 1}/${referenceFiles.length})：${rf.fileName}...`, progressBase + 20)
+        parts.push({ fileData: { mimeType: mime, fileUri: cached.uri } })
+      } else {
+        onProgress?.(`上傳大型 PDF (${i + 1}/${referenceFiles.length})：${rf.fileName}...`, progressBase)
+        const uploaded = await uploadToGeminiFilesAPI(apiKey, rf.blob, mime, rf.fileName, onProgress, signal)
+        uploadedPdfCache.set(cacheKey, { ...uploaded, expiresAt: Date.now() + PDF_URI_TTL_MS })
+        parts.push({ fileData: { mimeType: mime, fileUri: uploaded.uri } })
+      }
     }
   }
 
-  return { parts, uploadedFileNames }
+  return { parts }
 }
 
 /** Gemini gets the PDFs themselves in reviewer mode, so their digests would only repeat them. */
@@ -1295,79 +1574,78 @@ export async function digestReferenceFile(params: {
   settings: AISettings
   glossary: GlossaryTerm[]
   onProgress?: AudioProgressCallback
+  signal?: AbortSignal
 }): Promise<{ content: string; pages: number; incomplete: boolean }> {
-  const { file, settings, glossary, onProgress } = params
+  const { file, settings, glossary, onProgress, signal } = params
   const apiKey = settings.geminiApiKey.trim()
   if (settings.provider !== 'gemini' || !apiKey) {
     throw new Error('擷取 PDF 重點需要 Gemini API Key，請先到「設定與詞庫」填入。')
   }
-  const { parts, uploadedFileNames } = await prepareReferencePartsForGemini(apiKey, [file], onProgress)
+  const { parts } = await prepareReferencePartsForGemini(apiKey, [file], onProgress, signal)
   const pages = new Map<number, string>()
   let incomplete = true
 
-  try {
-    for (let pass = 0; pass < MAX_DIGEST_PASSES; pass += 1) {
-      const last = pages.size ? Math.max(...pages.keys()) : 0
-      onProgress?.(last ? `已讀到第 ${last} 頁，繼續...` : 'AI 正在逐頁擷取重點...', Math.min(90, 60 + pass * 5))
-      let batch: Array<{ page: number; label?: string; points: string }>
-      let truncated: boolean
-      try {
-        const res = await postGeminiGenerateContent(
-          apiKey,
-          settings.geminiModel || DEFAULT_GEMINI_MODEL,
-          {
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  ...parts,
-                  {
-                    text: `請逐頁擷取這份「${file.docKind}」的重點，供審查會議回覆時查找引用（繁體中文台灣用語）。
+  for (let pass = 0; pass < MAX_DIGEST_PASSES; pass += 1) {
+    if (signal?.aborted) throw createUserAbortError()
+    const last = pages.size ? Math.max(...pages.keys()) : 0
+    onProgress?.(last ? `已讀到第 ${last} 頁，繼續...` : 'AI 正在逐頁擷取重點...', Math.min(90, 60 + pass * 5))
+    let batch: Array<{ page: number; label?: string; points: string }>
+    let truncated: boolean
+    try {
+      const res = await postGeminiGenerateContent(
+        apiKey,
+        settings.geminiModel || DEFAULT_GEMINI_MODEL,
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                ...parts,
+                {
+                  text: `請逐頁擷取這份「${file.docKind}」的重點，供審查會議回覆時查找引用（繁體中文台灣用語）。
 - ${last ? `前 ${last} 頁已完成，請從 PDF 的第 ${last + 1} 頁開始，直到最後一頁。` : '從第 1 頁開始，直到最後一頁。'}
 - 每頁 200 字以內，優先保留章節標題、數字與單位、表格與圖的結論、法規名稱與年份、期程、經費、結論與承諾。
 - 只寫頁面上有的內容，看不清楚就寫「（無法辨識）」。空白頁略過。
 - page 是 PDF 的實際頁序（第一頁為 1）；label 是頁面上印的頁碼，沒有就填空字串。
 ${buildGlossaryPrompt(glossary)}
 請嚴格回傳 JSON：{"pages":[{"page":1,"label":"","points":"重點"}]}`,
-                  },
-                ],
-              },
-            ],
-            generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
-          },
-          '擷取 PDF 重點',
-          { onWait: (sec) => onProgress?.(`AI 伺服器忙碌，${sec} 秒後自動重試...`, 60) }
-        )
-        const data = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-        }
-        const raw = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
-        const parsed = parseModelJson<{ pages?: typeof batch }>(raw)
-        batch = parsed.value.pages || []
-        truncated = parsed.truncated
-      } catch (err) {
-        if (!pages.size) throw err
-        break
+                },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+        },
+        '擷取 PDF 重點',
+        { onWait: (sec) => onProgress?.(`AI 伺服器忙碌，${sec} 秒後自動重試...`, 60), signal }
+      )
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
       }
-
-      let added = 0
-      for (const item of batch) {
-        const page = Math.round(Number(item?.page))
-        const points = String(item?.points ?? '').replace(/\s+/g, ' ').trim()
-        if (!(page > last) || !points || pages.has(page)) continue
-        const label = String(item.label ?? '').trim()
-        const name = label && label !== String(page) ? `P.${label}（PDF 第 ${page} 頁）` : `P.${page}`
-        pages.set(page, `${name}：${points}`)
-        added += 1
-      }
-      if (!truncated) {
-        incomplete = false
-        break
-      }
-      if (!added) break
+      const raw = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+      const parsed = parseModelJson<{ pages?: typeof batch }>(raw)
+      batch = parsed.value.pages || []
+      truncated = parsed.truncated
+    } catch (err) {
+      if (isAbortError(err)) throw err
+      if (!pages.size) throw err
+      break
     }
-  } finally {
-    cleanupGeminiFiles(apiKey, uploadedFileNames)
+
+    let added = 0
+    for (const item of batch) {
+      const page = Math.round(Number(item?.page))
+      const points = String(item?.points ?? '').replace(/\s+/g, ' ').trim()
+      if (!(page > last) || !points || pages.has(page)) continue
+      const label = String(item.label ?? '').trim()
+      const name = label && label !== String(page) ? `P.${label}（PDF 第 ${page} 頁）` : `P.${page}`
+      pages.set(page, `${name}：${points}`)
+      added += 1
+    }
+    if (!truncated) {
+      incomplete = false
+      break
+    }
+    if (!added) break
   }
 
   if (!pages.size) throw new Error('沒有從這份 PDF 讀到內容，請確認檔案未加密或損毀。')
@@ -1381,8 +1659,9 @@ export async function runPreMeetingPDFReview(params: {
   settings: AISettings
   glossary: GlossaryTerm[]
   onProgress?: AudioProgressCallback
+  signal?: AbortSignal
 }): Promise<{ inquiries: ReviewerInquiry[]; usedLocalFallback: boolean }> {
-  const { meeting, referenceFiles, settings, glossary, onProgress } = params
+  const { meeting, referenceFiles, settings, glossary, onProgress, signal } = params
 
   if (!referenceFiles.length && !meeting.referenceDocs.length) {
     throw new Error('請先上傳至少一份 PDF 報告書／簡報，或在「事前參考資料」貼上書面重點後再執行書面預審。')
@@ -1471,61 +1750,54 @@ ${buildGlossaryPrompt(glossary)}${buildReferencePrompt(withoutAttached(meeting.r
   if (settings.provider === 'gemini') {
     const apiKey = settings.geminiApiKey.trim()
     const model = settings.geminiModel || DEFAULT_GEMINI_MODEL
-    const { parts, uploadedFileNames } = await prepareReferencePartsForGemini(
+    const { parts } = await prepareReferencePartsForGemini(apiKey, referenceFiles, onProgress, signal)
+    onProgress?.('AI 委員幕僚正在精讀報告書與簡報、交叉核對數據與法規...', 68)
+    const res = await postGeminiGenerateContent(
       apiKey,
-      referenceFiles,
-      onProgress
-    )
-    try {
-      onProgress?.('AI 委員幕僚正在精讀報告書與簡報、交叉核對數據與法規...', 68)
-      const res = await postGeminiGenerateContent(
-        apiKey,
-        model,
-        {
-          contents: [{ role: 'user', parts: [...parts, { text: prompt }] }],
-          generationConfig: {
-            temperature: 0.25,
-            responseMimeType: 'application/json',
-          },
+      model,
+      {
+        contents: [{ role: 'user', parts: [...parts, { text: prompt }] }],
+        generationConfig: {
+          temperature: 0.25,
+          responseMimeType: 'application/json',
         },
-        'Gemini 書面預審失敗'
-      )
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-      }
-      const rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
-      onProgress?.('彙整條列式初審提問清單...', 92)
-      const parsed = safeParseJson<ReviewerAIResponse>(rawText)
-      const startOrder = (meeting.reviewerInquiries || []).length + 1
-      const now = Date.now()
+      },
+      'Gemini 書面預審失敗',
+      { signal }
+    )
+    const data = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+    }
+    const rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+    onProgress?.('彙整條列式初審提問清單...', 92)
+    const parsed = safeParseJson<ReviewerAIResponse>(rawText)
+    const startOrder = (meeting.reviewerInquiries || []).length + 1
+    const now = Date.now()
 
-      return {
-        inquiries: (parsed.inquiries || []).map((item, idx) => ({
-          id: generateId('ri'),
-          orderNo: startOrder + idx,
-          timestampSec: 0,
-          source: 'pre-review',
-          category: normalizeReviewerCategory(item.category),
-          severity: normalizeSeverity(item.severity),
-          pageRef: item.pageRef || '',
-          evidenceGap: applyGlossaryCorrections(item.evidenceGap || '', glossary),
-          questionDraft: applyGlossaryCorrections(item.questionDraft || '', glossary),
-          formalComment: applyGlossaryCorrections(item.formalComment || '', glossary),
-          presenterReply: '',
-          status: 'to-ask',
-          createdAt: now + idx,
-        })),
-        usedLocalFallback: false,
-      }
-    } finally {
-      cleanupGeminiFiles(apiKey, uploadedFileNames)
+    return {
+      inquiries: (parsed.inquiries || []).map((item, idx) => ({
+        id: generateId('ri'),
+        orderNo: startOrder + idx,
+        timestampSec: 0,
+        source: 'pre-review',
+        category: normalizeReviewerCategory(item.category),
+        severity: normalizeSeverity(item.severity),
+        pageRef: item.pageRef || '',
+        evidenceGap: applyGlossaryCorrections(item.evidenceGap || '', glossary),
+        questionDraft: applyGlossaryCorrections(item.questionDraft || '', glossary),
+        formalComment: applyGlossaryCorrections(item.formalComment || '', glossary),
+        presenterReply: '',
+        status: 'to-ask',
+        createdAt: now + idx,
+      })),
+      usedLocalFallback: false,
     }
   } else {
     if (referenceFiles.length > 0 && !meeting.referenceDocs.length) {
       throw new Error('OpenAI 相容模式暫不支援直傳 PDF 檔案，請切換為 Google Gemini API（免費），或將重點文字貼入「事前參考資料」。')
     }
     onProgress?.('AI 正在分析文字參考資料...', 60)
-    const raw = await callOpenAICompatibleText(settings, prompt, true)
+    const raw = await callOpenAICompatibleText(settings, prompt, true, signal)
     const parsed = safeParseJson<ReviewerAIResponse>(raw)
     const startOrder = (meeting.reviewerInquiries || []).length + 1
     const now = Date.now()
@@ -1556,8 +1828,9 @@ export async function crossCheckLivePresentationForReviewer(params: {
   settings: AISettings
   glossary: GlossaryTerm[]
   onProgress?: AudioProgressCallback
+  signal?: AbortSignal
 }): Promise<{ inquiries: ReviewerInquiry[]; usedLocalFallback: boolean }> {
-  const { meeting, referenceFiles, settings, glossary, onProgress } = params
+  const { meeting, referenceFiles, settings, glossary, onProgress, signal } = params
 
   if (!meeting.transcript.length) {
     throw new Error('尚未有現場簡報逐字稿。若要在開會前先看書面檔案提問，請點「AI 書面預審」。')
@@ -1605,7 +1878,8 @@ export async function crossCheckLivePresentationForReviewer(params: {
     settings,
     meeting.transcript.map(
       (t) => `[${formatTimecode(t.timestampSec)} | sec=${t.timestampSec}] ${t.speaker}(${t.role}): ${t.text}`
-    )
+    ),
+    signal
   )
 
   const existingList = (meeting.reviewerInquiries || [])
@@ -1647,55 +1921,48 @@ ${transcriptBlock}
   if (settings.provider === 'gemini') {
     const apiKey = settings.geminiApiKey.trim()
     const model = settings.geminiModel || DEFAULT_GEMINI_MODEL
-    const { parts, uploadedFileNames } = await prepareReferencePartsForGemini(
+    const { parts } = await prepareReferencePartsForGemini(apiKey, referenceFiles, onProgress, signal)
+    onProgress?.('AI 正在交叉比對現場口頭報告與書面 PDF 資料...', 72)
+    const res = await postGeminiGenerateContent(
       apiKey,
-      referenceFiles,
-      onProgress
-    )
-    try {
-      onProgress?.('AI 正在交叉比對現場口頭報告與書面 PDF 資料...', 72)
-      const res = await postGeminiGenerateContent(
-        apiKey,
-        model,
-        {
-          contents: [{ role: 'user', parts: [...parts, { text: prompt }] }],
-          generationConfig: {
-            temperature: 0.25,
-            responseMimeType: 'application/json',
-          },
+      model,
+      {
+        contents: [{ role: 'user', parts: [...parts, { text: prompt }] }],
+        generationConfig: {
+          temperature: 0.25,
+          responseMimeType: 'application/json',
         },
-        'Gemini 現場交叉比對失敗'
-      )
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-      }
-      const rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
-      const parsed = safeParseJson<ReviewerAIResponse>(rawText)
-      const startOrder = (meeting.reviewerInquiries || []).length + 1
-      const now = Date.now()
-      return {
-        inquiries: (parsed.inquiries || []).map((item, idx) => ({
-          id: generateId('ri'),
-          orderNo: startOrder + idx,
-          timestampSec: Math.max(0, Math.round(item.timestampSec || 0)),
-          source: 'live-cross-check',
-          category: normalizeReviewerCategory(item.category),
-          severity: normalizeSeverity(item.severity),
-          pageRef: item.pageRef || '',
-          evidenceGap: applyGlossaryCorrections(item.evidenceGap || '', glossary),
-          questionDraft: applyGlossaryCorrections(item.questionDraft || '', glossary),
-          formalComment: applyGlossaryCorrections(item.formalComment || '', glossary),
-          presenterReply: '',
-          status: 'to-ask',
-          createdAt: now + idx,
-        })),
-        usedLocalFallback: false,
-      }
-    } finally {
-      cleanupGeminiFiles(apiKey, uploadedFileNames)
+      },
+      'Gemini 現場交叉比對失敗',
+      { signal }
+    )
+    const data = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+    }
+    const rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+    const parsed = safeParseJson<ReviewerAIResponse>(rawText)
+    const startOrder = (meeting.reviewerInquiries || []).length + 1
+    const now = Date.now()
+    return {
+      inquiries: (parsed.inquiries || []).map((item, idx) => ({
+        id: generateId('ri'),
+        orderNo: startOrder + idx,
+        timestampSec: Math.max(0, Math.round(item.timestampSec || 0)),
+        source: 'live-cross-check',
+        category: normalizeReviewerCategory(item.category),
+        severity: normalizeSeverity(item.severity),
+        pageRef: item.pageRef || '',
+        evidenceGap: applyGlossaryCorrections(item.evidenceGap || '', glossary),
+        questionDraft: applyGlossaryCorrections(item.questionDraft || '', glossary),
+        formalComment: applyGlossaryCorrections(item.formalComment || '', glossary),
+        presenterReply: '',
+        status: 'to-ask',
+        createdAt: now + idx,
+      })),
+      usedLocalFallback: false,
     }
   } else {
-    const raw = await callOpenAICompatibleText(settings, prompt, true)
+    const raw = await callOpenAICompatibleText(settings, prompt, true, signal)
     const parsed = safeParseJson<ReviewerAIResponse>(raw)
     const startOrder = (meeting.reviewerInquiries || []).length + 1
     const now = Date.now()

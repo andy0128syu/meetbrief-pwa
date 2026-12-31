@@ -253,6 +253,7 @@ export function ParticipantsModal({
       return
     }
     const chosenRole = renameRoles[oldName] || ''
+    setUndoMerge({ restore: speakerSnapshot(meeting) })
 
     onUpdateMeeting((prev) => {
       const updatedTranscript = prev.transcript.map((t) =>
@@ -420,7 +421,7 @@ export function ParticipantsModal({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {participants.map((p, idx) => (
                 <div key={p.id} className="participant-edit-row">
-                  <span className="shortcut-key" title={`會議現場按 Alt+${idx + 1} 或直接點擊快選`}>
+                  <span className="shortcut-key" title={`會議現場按數字鍵 ${idx + 1} 或直接點擊快選`}>
                     {idx + 1}
                   </span>
                   <input

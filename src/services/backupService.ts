@@ -6,6 +6,7 @@ import type {
   ParticipantPreset,
   ReferenceFileRecord,
 } from '../types/meeting'
+import { PasswordRequiredError, decryptBlob, encryptBlob, isEncryptedBackup } from '../utils/crypto'
 import { formatFileSize, formatLocalDate, formatTimecode } from '../utils/format'
 import { type ZipEntry, createZip, readZip } from '../utils/zip'
 import { sanitizeFileName } from './exportService'
@@ -27,11 +28,14 @@ const MANIFEST = 'meetbrief-backup.json'
 
 export type BackupProgress = (message: string) => void
 
-/** Everything stored on this device except AI keys, as a ZIP that also opens without the app. */
+export { PasswordRequiredError }
+
+/** Everything stored on this device except AI keys, as a ZIP (or password-encrypted .mbbackup). */
 export async function createFullBackup(
   meetingId: string | null,
-  onProgress?: BackupProgress
-): Promise<{ blob: Blob; fileName: string }> {
+  onProgress?: BackupProgress,
+  password?: string
+): Promise<{ blob: Blob; fileName: string; encrypted: boolean }> {
   onProgress?.('讀取本機資料...')
   const meetings = meetingId ? await db.meetings.where('id').equals(meetingId).toArray() : await db.meetings.toArray()
   if (!meetings.length) throw new Error('沒有可備份的會議')
@@ -75,8 +79,8 @@ export async function createFullBackup(
     'MeetBrief 議錄助手 完整備份清單',
     `備份時間：${new Date().toLocaleString('zh-TW', { hour12: false })}`,
     '',
-    '注意：此檔案未加密，內含會議錄音、逐字稿與書面資料，請依機關或公司的資安規定保管與交付。',
-    '不含 AI 金鑰。還原方式：「設定與詞庫」→「還原備份」，選擇這個 .zip 原始檔。',
+    '注意：此備份內含會議錄音、逐字稿與書面資料，請依機關或公司的資安規定保管與交付。',
+    '不含 AI 金鑰。還原方式：「設定與詞庫」→「還原備份」，選擇這個備份原始檔。',
     '',
     ...meetings.flatMap((m) => [
       `■ ${m.title}（${m.dateStr}，${formatTimecode(m.durationSec)}）`,
@@ -88,7 +92,7 @@ export async function createFullBackup(
     ]),
   ].join('\r\n')
 
-  const blob = await createZip(
+  const zipBlob = await createZip(
     [
       { path: MANIFEST, blob: new Blob([JSON.stringify(manifest)], { type: 'application/json' }) },
       { path: '備份清單.txt', blob: new Blob(['\ufeff', list], { type: 'text/plain' }) },
@@ -97,7 +101,17 @@ export async function createFullBackup(
     (done, total) => onProgress?.(`打包中 ${done}／${total}...`)
   )
   const scope = meetingId ? sanitizeFileName(meetings[0].title).slice(0, 40).trim() : '全部會議'
-  return { blob, fileName: `MeetBrief完整備份_${scope}_${formatLocalDate()}.zip` }
+  const trimmedPwd = password?.trim()
+  if (trimmedPwd) {
+    onProgress?.('正在以 AES-256-GCM 加密備份檔...')
+    const encryptedBlob = await encryptBlob(zipBlob, trimmedPwd)
+    return {
+      blob: encryptedBlob,
+      fileName: `MeetBrief加密備份_${scope}_${formatLocalDate()}.mbbackup`,
+      encrypted: true,
+    }
+  }
+  return { blob: zipBlob, fileName: `MeetBrief完整備份_${scope}_${formatLocalDate()}.zip`, encrypted: false }
 }
 
 export interface RestoreResult {
@@ -115,18 +129,29 @@ function isMeeting(m: unknown): m is Meeting {
   )
 }
 
-/** Accepts full .zip backups and the older text-only .json files. Never overwrites newer work. */
-export async function restoreBackup(file: Blob, onProgress?: BackupProgress): Promise<RestoreResult> {
-  const magic = new Uint8Array(await file.slice(0, 2).arrayBuffer())
+/** Accepts full .zip backups, password-encrypted .mbbackup files, and older text-only .json files. Never overwrites newer work. */
+export async function restoreBackup(
+  file: Blob,
+  onProgress?: BackupProgress,
+  password?: string
+): Promise<RestoreResult> {
+  let targetFile = file
+  if (await isEncryptedBackup(file)) {
+    if (!password?.trim()) throw new PasswordRequiredError()
+    onProgress?.('正在解密備份檔...')
+    targetFile = await decryptBlob(file, password.trim())
+  }
+
+  const magic = new Uint8Array(await targetFile.slice(0, 2).arrayBuffer())
   let data: Partial<BackupManifest>
   let blobs = new Map<string, Blob>()
   if (magic[0] === 0x50 && magic[1] === 0x4b) {
-    blobs = await readZip(file, (done, total) => onProgress?.(`檢查檔案 ${done}／${total}...`))
+    blobs = await readZip(targetFile, (done, total) => onProgress?.(`檢查檔案 ${done}／${total}...`))
     const manifest = blobs.get(MANIFEST)
     if (!manifest) throw new Error('這不是 MeetBrief 的備份檔')
     data = JSON.parse(await manifest.text()) as Partial<BackupManifest>
   } else {
-    data = JSON.parse(await file.text()) as Partial<BackupManifest>
+    data = JSON.parse(await targetFile.text()) as Partial<BackupManifest>
   }
   if (!Array.isArray(data.meetings) || !data.meetings.every(isMeeting)) {
     throw new Error('備份檔格式不正確，找不到完整的會議資料')

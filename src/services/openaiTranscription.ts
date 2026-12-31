@@ -1,11 +1,13 @@
 import type { GlossaryTerm } from '../types/meeting'
 import { formatTimecode } from '../utils/format'
 import { splitAudio } from '../utils/audioSplit'
+import { combineSignals, createUserAbortError, isAbortError, sleepAbortable } from './geminiClient'
 
 const OPENAI_TRANSCRIBE_MODEL = 'gpt-transcribe'
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 const MAX_KEYWORDS = 100
 const PARALLEL_REQUESTS = 3
+const TRANSCRIBE_TIMEOUT_MS = 180_000
 
 export interface TimedText {
   timestampSec: number
@@ -40,12 +42,28 @@ async function splitRecording(file: Blob, fileName: string): Promise<Piece[]> {
   return [{ startSec: 0, blob: file, name: fileName }]
 }
 
-async function postTranscription(baseUrl: string, apiKey: string, form: FormData): Promise<Response> {
-  const res = await fetch(`${baseUrl}/audio/transcriptions`, {
-    method: 'POST',
-    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
-    body: form,
-  })
+async function postTranscription(
+  baseUrl: string,
+  apiKey: string,
+  form: FormData,
+  signal?: AbortSignal
+): Promise<Response> {
+  if (signal?.aborted) throw createUserAbortError()
+  let res: Response
+  try {
+    res = await fetch(`${baseUrl}/audio/transcriptions`, {
+      method: 'POST',
+      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      body: form,
+      signal: combineSignals(TRANSCRIBE_TIMEOUT_MS, signal),
+    })
+  } catch (err) {
+    if (signal?.aborted || isAbortError(err)) throw createUserAbortError()
+    if (err instanceof DOMException && err.name === 'TimeoutError') {
+      throw new Error('語音轉譯逾時，請稍後重試或改用較短片段')
+    }
+    throw err
+  }
   if (!res.ok) {
     const errText = await res.text()
     throw new Error(`語音轉譯失敗 (${res.status})：${errText.slice(0, 240)}`)
@@ -61,8 +79,9 @@ export async function transcribeWithOpenAI(params: {
   meetingTitle: string
   glossary: GlossaryTerm[]
   onProgress?: (done: number, total: number) => void
+  signal?: AbortSignal
 }): Promise<{ lines: TimedText[]; warnings: string[] }> {
-  const { baseUrl, apiKey, file, fileName, meetingTitle, glossary, onProgress } = params
+  const { baseUrl, apiKey, file, fileName, meetingTitle, glossary, onProgress, signal } = params
 
   // Self-hosted servers follow the original Whisper interface, including timestamps
   if (!isOfficialOpenAI(baseUrl)) {
@@ -71,7 +90,7 @@ export async function transcribeWithOpenAI(params: {
     form.append('model', 'whisper-1')
     form.append('language', 'zh')
     form.append('response_format', 'verbose_json')
-    const data = (await (await postTranscription(baseUrl, apiKey, form)).json()) as {
+    const data = (await (await postTranscription(baseUrl, apiKey, form, signal)).json()) as {
       text?: string
       segments?: Array<{ start: number; text: string }>
     }
@@ -97,7 +116,7 @@ export async function transcribeWithOpenAI(params: {
     form.append('languages[]', 'zh')
     form.append('languages[]', 'en')
     for (const keyword of keywords) form.append('keywords[]', keyword)
-    const data = (await (await postTranscription(baseUrl, apiKey, form)).json()) as { text?: string }
+    const data = (await (await postTranscription(baseUrl, apiKey, form, signal)).json()) as { text?: string }
     results[index] = (data.text || '').trim()
     done += 1
     onProgress?.(done, pieces.length)
@@ -108,13 +127,17 @@ export async function transcribeWithOpenAI(params: {
   let next = 1
   const worker = async () => {
     while (next < pieces.length) {
+      if (signal?.aborted) throw createUserAbortError()
       const index = next
       next += 1
       try {
         await transcribePiece(index)
-      } catch {
-        await new Promise((r) => setTimeout(r, 5000))
-        await transcribePiece(index).catch(() => {})
+      } catch (err) {
+        if (signal?.aborted || isAbortError(err)) throw createUserAbortError()
+        await sleepAbortable(5000, signal)
+        await transcribePiece(index).catch((retryErr) => {
+          if (signal?.aborted || isAbortError(retryErr)) throw createUserAbortError()
+        })
       }
     }
   }

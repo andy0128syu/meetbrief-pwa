@@ -110,8 +110,10 @@ export function CasePanel({
             className="btn btn-secondary btn-sm"
             disabled={!all.length}
             onClick={() => {
-              exportCaseToExcel(meeting.projectCode, related, all)
-              onNotify('已匯出全案辦理情形對照表')
+              void exportCaseToExcel(meeting.projectCode, related, all).then(
+                () => onNotify('已匯出全案辦理情形對照表'),
+                (err) => onNotify(`匯出失敗：${err instanceof Error ? err.message : '未知錯誤'}`)
+              )
             }}
           >
             <FileSpreadsheet size={14} />

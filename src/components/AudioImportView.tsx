@@ -7,9 +7,11 @@ import {
   Trash2,
   Upload,
   Users,
+  X,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { type MutableRefObject, useRef, useState } from 'react'
 import { DEFAULT_PARTICIPANTS, db } from '../db/database'
+import { dedupeQuestions } from '../utils/dedupe'
 import { linesOfRecording, nextImportOffset, replaceRecordedTranscript } from '../utils/liveMerge'
 import type {
   AISettings,
@@ -18,6 +20,7 @@ import type {
   Meeting,
 } from '../types/meeting'
 import { downloadRecording } from '../services/exportService'
+import { isAbortError } from '../services/geminiClient'
 import { mergeSegments } from '../services/recordingStore'
 import { hasConfiguredAIKey, hasUnfinishedPieces, transcribeAndAnalyzeAudioFile } from '../services/aiService'
 import {
@@ -44,6 +47,8 @@ export interface ImportNote {
 interface AudioImportViewProps {
   job: ImportJob | null
   onJobChange: (job: ImportJob | null) => void
+  abortRef: MutableRefObject<AbortController | null>
+  onCancelJob: () => void
   note: ImportNote | undefined
   onNoteChange: (meetingId: string, note: ImportNote) => void
   meeting: Meeting
@@ -64,6 +69,8 @@ const FORMAT_LIST = ['.m4a', '.mp3', '.wav', '.ogg', '.webm', '.aac', '.flac', '
 export function AudioImportView({
   job,
   onJobChange,
+  abortRef,
+  onCancelJob,
   note,
   onNoteChange,
   meeting,
@@ -154,7 +161,7 @@ export function AudioImportView({
   const handleRequestTranscription = (seg: AudioSegmentRecord) => {
     const lines = linesOf(seg)
     const isRepeat = lines.some((t) => t.segmentId === seg.id || seg.source === 'imported-file')
-    if (!hasUnfinishedPieces(seg.blob) && (isRepeat || lines.some((t) => t.isEdited))) setConfirmId(seg.id)
+    if (!hasUnfinishedPieces(seg.blob, seg.id) && (isRepeat || lines.some((t) => t.isEdited))) setConfirmId(seg.id)
     else void handleTranscribeSegment(seg)
   }
 
@@ -178,6 +185,8 @@ export function AudioImportView({
     }
 
     const meetingId = meeting.id
+    const controller = new AbortController()
+    abortRef.current = controller
     setConfirmId(null)
     onNoteChange(meetingId, {})
     const progress = (stage: string, percent: number) =>
@@ -190,6 +199,7 @@ export function AudioImportView({
       const { questions, summaryPatch, warnings } = await transcribeAndAnalyzeAudioFile({
         file: seg.blob,
         fileName: seg.fileName,
+        segmentId: seg.id,
         offsetSec: seg.offsetSec,
         settings,
         glossary,
@@ -199,29 +209,39 @@ export function AudioImportView({
         expectedParticipantCount: expectedCount,
         existingQuestions: meeting.questions,
         onProgress: progress,
+        signal: controller.signal,
         onTranscript: (entries, covered) => {
           transcriptCount = entries.length
           const ranges =
             seg.source === 'imported-file'
               ? covered
               : covered.map((r) => ({ ...r, endSec: Math.min(r.endSec, seg.offsetSec + seg.durationSec + 1) }))
-          isRepeat = linesOfRecording(meeting.transcript, seg, ranges, isOnlyRecording).some(
-            (t) => t.segmentId === seg.id || seg.source === 'imported-file'
-          )
-          onUpdateMeeting((prev) => ({
-            ...prev,
-            durationSec: Math.max(prev.durationSec, seg.offsetSec + seg.durationSec),
-            transcript: replaceRecordedTranscript(prev.transcript, seg, ranges, entries, isOnlyRecording),
-            updatedAt: Date.now(),
-          }))
+          onUpdateMeeting((prev) => {
+            if (
+              linesOfRecording(prev.transcript, seg, ranges, isOnlyRecording).some(
+                (t) => t.segmentId === seg.id || seg.source === 'imported-file'
+              )
+            ) {
+              isRepeat = true
+            }
+            return {
+              ...prev,
+              durationSec: Math.max(prev.durationSec, seg.offsetSec + seg.durationSec),
+              transcript: replaceRecordedTranscript(prev.transcript, seg, ranges, entries, isOnlyRecording),
+              updatedAt: Date.now(),
+            }
+          })
         },
       })
 
+      let addedQuestions = 0
       onUpdateMeeting((prev) => {
+        const freshQuestions = dedupeQuestions(prev.questions, questions)
+        addedQuestions = freshQuestions.length
         const baseOrder = prev.questions.length
         const mergedQuestions = [
           ...prev.questions,
-          ...questions.map((q, idx) => ({ ...q, orderNo: baseOrder + idx + 1 })),
+          ...freshQuestions.map((q, idx) => ({ ...q, orderNo: baseOrder + idx + 1 })),
         ]
         // A second transcription must not add the same summary and decisions again
         if (isRepeat && (prev.summary.executiveSummary || prev.summary.keyDecisions.length)) {
@@ -264,18 +284,25 @@ export function AudioImportView({
 
       onNotify(
         isRepeat
-          ? `重新轉譯完成！已更新 ${transcriptCount} 段逐字稿，新增 ${questions.length} 項委員意見；原有摘要與決議保留不變。`
-          : `轉譯完成！已新增 ${transcriptCount} 段逐字稿與 ${questions.length} 項委員審查意見。`
+          ? `重新轉譯完成！已更新 ${transcriptCount} 段逐字稿，新增 ${addedQuestions} 項委員意見；原有摘要與決議保留不變。`
+          : `轉譯完成！已新增 ${transcriptCount} 段逐字稿與 ${addedQuestions} 項委員審查意見。`
       )
       onNoteChange(meetingId, {
         error: warnings.join('\n') || undefined,
         suggestMerge: seg.durationSec > 5 * 60,
       })
     } catch (err) {
-      const msg = `音檔轉譯失敗：${err instanceof Error ? err.message : '未知錯誤'}`
-      onNoteChange(meetingId, { error: msg })
-      onNotify(msg)
+      if (isAbortError(err)) {
+        const msg = '已取消轉譯；已完成的分段與進度已保留，下次再按即可續傳。'
+        onNoteChange(meetingId, { error: msg })
+        onNotify(msg)
+      } else {
+        const msg = `音檔轉譯失敗：${err instanceof Error ? err.message : '未知錯誤'}`
+        onNoteChange(meetingId, { error: msg })
+        onNotify(msg)
+      }
     } finally {
+      if (abortRef.current === controller) abortRef.current = null
       onJobChange(null)
     }
   }
@@ -312,6 +339,7 @@ export function AudioImportView({
   const handleDeleteSegment = async (segId: string) => {
     setDeleteId(null)
     await db.audioSegments.delete(segId)
+    await db.transcriptionProgress.delete(segId).catch(() => {})
     onSegmentDeleted(segId)
     onNotify('已移除本地音檔')
   }
@@ -414,13 +442,24 @@ export function AudioImportView({
 
         {job && (
           <section className="surface-card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, fontSize: 13.5 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 8, fontSize: 13.5 }}>
               <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <Loader2 size={15} className="spin" />
                 {job.meetingId !== meeting.id && '另一場會議：'}
                 {job.stage}
               </span>
-              <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{job.percent}%</span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{job.percent}%</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  style={{ color: 'var(--danger)' }}
+                  onClick={onCancelJob}
+                >
+                  <X size={13} />
+                  取消轉譯
+                </button>
+              </div>
             </div>
             <div className="progress-track">
               <div className="progress-fill" style={{ width: `${job.percent}%` }} />

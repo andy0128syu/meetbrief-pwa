@@ -8,6 +8,7 @@ import type {
   ParticipantPreset,
   RecordingChunk,
   ReferenceFileRecord,
+  TranscriptionProgressRecord,
 } from '../types/meeting'
 import { isOfficialOpenAI } from '../services/openaiTranscription'
 import { formatLocalDate } from '../utils/format'
@@ -18,6 +19,7 @@ class MeetBriefDB extends Dexie {
   glossary!: Table<GlossaryTerm, string>
   referenceFiles!: Table<ReferenceFileRecord, string>
   recordingChunks!: Table<RecordingChunk, number>
+  transcriptionProgress!: Table<TranscriptionProgressRecord, string>
 
   constructor() {
     super('MeetBriefLocalDB')
@@ -33,6 +35,7 @@ class MeetBriefDB extends Dexie {
       referenceFiles: 'id, meetingId, createdAt, docKind',
     })
     this.version(3).stores({ recordingChunks: '++key, recordingId' })
+    this.version(4).stores({ transcriptionProgress: 'segmentId, updatedAt' })
   }
 }
 
@@ -49,9 +52,15 @@ export const DEFAULT_AI_SETTINGS: AISettings = {
   speakerDefaultRole: '審查委員',
   organizationName: '專案顧問團隊',
   liveAI: false,
+  apiKeyStorage: 'local',
+  micDeviceId: '',
+  farFieldMode: false,
+  theme: 'light',
+  docxLandscape: true,
 }
 
 const SETTINGS_STORAGE_KEY = 'meetbrief_ai_settings_v1'
+const SESSION_KEYS_STORAGE_KEY = 'meetbrief_ai_session_keys_v1'
 const PRESETS_STORAGE_KEY = 'meetbrief_participant_presets_v1'
 
 const RETIRED_GEMINI_MODELS = new Set([
@@ -112,15 +121,38 @@ export function saveParticipantPresets(presets: ParticipantPreset[]): void {
 export function loadAISettings(): AISettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY)
-    if (!raw) return { ...DEFAULT_AI_SETTINGS }
-    const merged = { ...DEFAULT_AI_SETTINGS, ...JSON.parse(raw) } as AISettings
+    const merged = raw
+      ? ({ ...DEFAULT_AI_SETTINGS, ...JSON.parse(raw) } as AISettings)
+      : { ...DEFAULT_AI_SETTINGS }
+
+    if (merged.apiKeyStorage === 'session') {
+      try {
+        const sessionRaw = sessionStorage.getItem(SESSION_KEYS_STORAGE_KEY)
+        if (sessionRaw) {
+          const keys = JSON.parse(sessionRaw) as { geminiApiKey?: string; openaiApiKey?: string }
+          merged.geminiApiKey = keys.geminiApiKey ?? ''
+          merged.openaiApiKey = keys.openaiApiKey ?? ''
+        } else {
+          merged.geminiApiKey = ''
+          merged.openaiApiKey = ''
+        }
+      } catch {
+        merged.geminiApiKey = ''
+        merged.openaiApiKey = ''
+      }
+    }
+
+    let changed = false
     if (!merged.geminiModel || RETIRED_GEMINI_MODELS.has(merged.geminiModel)) {
       merged.geminiModel = DEFAULT_AI_SETTINGS.geminiModel
-      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(merged))
+      changed = true
     }
     if (isOfficialOpenAI(merged.openaiBaseUrl) && RETIRED_OPENAI_MODELS.has(merged.openaiModel)) {
       merged.openaiModel = DEFAULT_AI_SETTINGS.openaiModel
-      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(merged))
+      changed = true
+    }
+    if (changed && raw) {
+      saveAISettings(merged)
     }
     return merged
   } catch {
@@ -129,7 +161,103 @@ export function loadAISettings(): AISettings {
 }
 
 export function saveAISettings(settings: AISettings): void {
-  localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings))
+  if (settings.apiKeyStorage === 'session') {
+    const withoutKeys: AISettings = { ...settings, geminiApiKey: '', openaiApiKey: '' }
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(withoutKeys))
+    try {
+      sessionStorage.setItem(
+        SESSION_KEYS_STORAGE_KEY,
+        JSON.stringify({ geminiApiKey: settings.geminiApiKey, openaiApiKey: settings.openaiApiKey })
+      )
+    } catch {
+      // sessionStorage may be unavailable in restricted contexts
+    }
+  } else {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings))
+    try {
+      sessionStorage.removeItem(SESSION_KEYS_STORAGE_KEY)
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export interface StorageUsageSummary {
+  usageBytes: number
+  quotaBytes: number
+  persisted: boolean | null
+  byMeeting: Record<string, { audioBytes: number; audioCount: number; pdfBytes: number; pdfCount: number }>
+  totalMediaBytes: number
+}
+
+export async function getStorageUsageSummary(): Promise<StorageUsageSummary> {
+  const [estimate, persisted, audioList, pdfList] = await Promise.all([
+    navigator.storage?.estimate?.().catch(() => ({ usage: 0, quota: 0 })) ?? Promise.resolve({ usage: 0, quota: 0 }),
+    navigator.storage?.persisted?.().catch(() => null) ?? Promise.resolve(null),
+    db.audioSegments.toArray().catch(() => [] as AudioSegmentRecord[]),
+    db.referenceFiles.toArray().catch(() => [] as ReferenceFileRecord[]),
+  ])
+  const byMeeting: StorageUsageSummary['byMeeting'] = {}
+  let totalMediaBytes = 0
+  const ensure = (id: string) => {
+    if (!byMeeting[id]) byMeeting[id] = { audioBytes: 0, audioCount: 0, pdfBytes: 0, pdfCount: 0 }
+    return byMeeting[id]
+  }
+  for (const seg of audioList) {
+    const bytes = seg.sizeBytes || seg.blob?.size || 0
+    const row = ensure(seg.meetingId)
+    row.audioBytes += bytes
+    row.audioCount += 1
+    totalMediaBytes += bytes
+  }
+  for (const rf of pdfList) {
+    const bytes = rf.sizeBytes || rf.blob?.size || 0
+    const row = ensure(rf.meetingId)
+    row.pdfBytes += bytes
+    row.pdfCount += 1
+    totalMediaBytes += bytes
+  }
+  return {
+    usageBytes: estimate.usage ?? totalMediaBytes,
+    quotaBytes: estimate.quota ?? 0,
+    persisted,
+    byMeeting,
+    totalMediaBytes,
+  }
+}
+
+/** Deletes audio & PDF blobs for one meeting while keeping transcript, questions, and summary intact. */
+export async function clearMeetingMedia(meetingId: string): Promise<{ deletedAudio: number; deletedPdfs: number }> {
+  let deletedAudio = 0
+  let deletedPdfs = 0
+  await db.transaction('rw', db.audioSegments, db.referenceFiles, db.transcriptionProgress, async () => {
+    const segs = await db.audioSegments.where('meetingId').equals(meetingId).toArray()
+    deletedAudio = await db.audioSegments.where('meetingId').equals(meetingId).delete()
+    deletedPdfs = await db.referenceFiles.where('meetingId').equals(meetingId).delete()
+    for (const s of segs) await db.transcriptionProgress.delete(s.id)
+  })
+  return { deletedAudio, deletedPdfs }
+}
+
+/** Wipes all local meetings, recordings, PDFs, presets, and API keys (for shared meeting-room computers). */
+export async function clearAllSensitiveLocalData(): Promise<void> {
+  await db.transaction(
+    'rw',
+    [db.meetings, db.audioSegments, db.referenceFiles, db.recordingChunks, db.transcriptionProgress],
+    async () => {
+      await db.meetings.clear()
+      await db.audioSegments.clear()
+      await db.referenceFiles.clear()
+      await db.recordingChunks.clear()
+      await db.transcriptionProgress.clear()
+    }
+  )
+  try {
+    localStorage.removeItem(SETTINGS_STORAGE_KEY)
+    sessionStorage.removeItem(SESSION_KEYS_STORAGE_KEY)
+  } catch {
+    // ignore
+  }
 }
 
 export const DEFAULT_GLOSSARY: GlossaryTerm[] = [

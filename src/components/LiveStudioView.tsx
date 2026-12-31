@@ -8,9 +8,11 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Sparkles,
   Square,
   Users,
+  X,
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_PARTICIPANTS } from '../db/database'
@@ -27,6 +29,7 @@ import type {
 } from '../types/meeting'
 import type { LiveStatus } from '../services/liveTranscriber'
 import type { LiveRecorder } from '../hooks/useLiveRecorder'
+import type { MeetingAudio } from '../hooks/useMeetingAudio'
 import {
   crossCheckLivePresentationForReviewer,
   extractQuestionsFromLiveTranscript,
@@ -34,8 +37,9 @@ import {
   hasConfiguredAIKey,
   runPreMeetingPDFReview,
 } from '../services/aiService'
+import { dedupeQuestions, dedupeReviewerInquiries } from '../utils/dedupe'
+import { locateQuote } from '../utils/evidence'
 import { applyGlossaryCorrections, formatTimecode, generateId } from '../utils/format'
-import { useMeetingAudio } from '../hooks/useMeetingAudio'
 import { MeetingAudioBar } from './MeetingAudioBar'
 import { type QuestionActions, QuestionCard } from './QuestionCard'
 import { type TranscriptActions, TranscriptRow } from './TranscriptRow'
@@ -46,6 +50,7 @@ import { ReviewerInquiryBoard } from './ReviewerInquiryBoard'
 interface LiveStudioViewProps {
   meeting: Meeting
   audioSegments: AudioSegmentRecord[]
+  audio: MeetingAudio
   referenceFiles: ReferenceFileRecord[]
   settings: AISettings
   glossary: GlossaryTerm[]
@@ -73,9 +78,12 @@ const SPEAKER_ROLES: SpeakerRole[] = [
   '團隊旁白',
 ]
 
+type TranscriptRoleFilter = 'all' | 'committee' | 'whisper' | 'team'
+
 export function LiveStudioView({
   meeting,
   audioSegments,
+  audio,
   referenceFiles,
   settings,
   glossary,
@@ -105,23 +113,27 @@ export function LiveStudioView({
   const expectedCount = meeting.expectedParticipantCount ?? participants.length
 
   const [quickInput, setQuickInput] = useState('')
+  const [transcriptQuery, setTranscriptQuery] = useState('')
+  const [transcriptRoleFilter, setTranscriptRoleFilter] = useState<TranscriptRoleFilter>('all')
   const [questionFilter, setQuestionFilter] = useState<'all' | 'pending' | 'answered'>('all')
   const [mobilePane, setMobilePane] = useState<'transcript' | 'questions'>('questions')
   const [isExtracting, setIsExtracting] = useState(false)
   const [isPreReviewing, setIsPreReviewing] = useState(false)
   const [generatingReplyId, setGeneratingReplyId] = useState<string | null>(null)
-  const audio = useMeetingAudio(audioSegments)
   const activeAudioUrl = audio.url
   const transcriptEndRef = useRef<HTMLDivElement | null>(null)
 
-  // Keyboard shortcuts 1-9 (when not focused inside an input/textarea/select) to switch speaker instantly
+  // Keyboard shortcuts Digit1–Digit9 (reliable across Windows & macOS, with or without Alt)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey) return
       const tag = (e.target as HTMLElement | null)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
-      const idx = Number(e.key) - 1
-      if (Number.isInteger(idx) && idx >= 0 && idx < participants.length && idx < 9) {
+      const match = /^Digit([1-9])$/.exec(e.code)
+      if (!match) return
+      const idx = Number(match[1]) - 1
+      if (idx >= 0 && idx < participants.length) {
+        if (e.altKey) e.preventDefault()
         const picked = participants[idx]
         onSpeakerChange(picked.name, picked.role)
       }
@@ -135,14 +147,56 @@ export function LiveStudioView({
   const currentSec = isRecordingHere ? recorder.positionSec : meeting.durationSec || 0
 
   // Follows new lines only while the end is in view, so reading back is not interrupted
-  const [followEnd, setFollowEnd] = useState(true)
+  const [pausedFollowMeetingId, setPausedFollowMeetingId] = useState<string | null>(null)
+  const followEnd = pausedFollowMeetingId !== meeting.id
   const lastScrollTopRef = useRef(0)
+
+  const filteredTranscript = useMemo(() => {
+    const q = transcriptQuery.trim().toLowerCase()
+    if (!q && transcriptRoleFilter === 'all') return meeting.transcript
+    return meeting.transcript.filter((entry) => {
+      if (transcriptRoleFilter === 'committee' && entry.role !== '審查委員' && entry.role !== '主席／長官') {
+        return false
+      }
+      if (transcriptRoleFilter === 'whisper' && entry.role !== '團隊旁白') return false
+      if (transcriptRoleFilter === 'team' && entry.role !== '我方團隊' && entry.role !== '業務單位') {
+        return false
+      }
+      if (q && !entry.text.toLowerCase().includes(q) && !entry.speaker.toLowerCase().includes(q)) {
+        return false
+      }
+      return true
+    })
+  }, [meeting.transcript, transcriptQuery, transcriptRoleFilter])
+
+  // Active transcript entry ID matching current audio playback timestamp
+  const activePlaybackEntryId = useMemo(() => {
+    const sec = audio.currentMeetingSec
+    if (sec === null || !audio.isPlaying || !meeting.transcript.length) return null
+    let bestId: string | null = null
+    for (const t of meeting.transcript) {
+      if (t.timestampSec <= sec + 1) bestId = t.id
+      else break
+    }
+    return bestId
+  }, [audio.currentMeetingSec, audio.isPlaying, meeting.transcript])
+
+  // Pre-resolve evidence quotes once so QuestionCard's React.memo stays intact when new captions arrive
+  const questionEvidenceMap = useMemo(() => {
+    const map = new Map<string, TranscriptEntry | null>()
+    for (const q of meeting.questions) {
+      if (q.sourceQuote !== undefined) {
+        map.set(q.id, locateQuote(meeting.transcript, q.sourceQuote, q.timestampSec))
+      }
+    }
+    return map
+  }, [meeting.questions, meeting.transcript])
+
   useEffect(() => {
-    if (isRecordingHere) setFollowEnd(true)
-  }, [isRecordingHere])
-  useEffect(() => {
-    if (isRecordingHere && followEnd) transcriptEndRef.current?.scrollIntoView({ block: 'end' })
-  }, [meeting.transcript.length, isRecordingHere, followEnd])
+    if (isRecordingHere && followEnd && !transcriptQuery && transcriptRoleFilter === 'all') {
+      transcriptEndRef.current?.scrollIntoView({ block: 'end' })
+    }
+  }, [meeting.transcript.length, isRecordingHere, followEnd, transcriptQuery, transcriptRoleFilter])
 
   const pendingCount = useMemo(
     () => meeting.questions.filter((q) => q.status !== 'answered').length,
@@ -289,16 +343,25 @@ export function LiveStudioView({
         settings,
         glossary,
       })
-      onUpdateMeeting((prev) => ({
-        ...prev,
-        reviewerInquiries: [...(prev.reviewerInquiries || []), ...inquiries],
-        updatedAt: Date.now(),
-      }))
+      let addedCount = 0
+      onUpdateMeeting((prev) => {
+        const existing = prev.reviewerInquiries || []
+        const fresh = dedupeReviewerInquiries(existing, inquiries)
+        addedCount = fresh.length
+        return {
+          ...prev,
+          reviewerInquiries: [
+            ...existing,
+            ...fresh.map((item, i) => ({ ...item, orderNo: existing.length + i + 1 })),
+          ],
+          updatedAt: Date.now(),
+        }
+      })
       setMobilePane('questions')
       onNotify(
         usedLocalFallback
-          ? `已依本地檢核範本新增 ${inquiries.length} 條預審提問（填入 Gemini API Key 可精讀 PDF 頁碼抓漏）`
-          : `AI 書面預審完成！已從書面資料自動產出 ${inquiries.length} 條審查提問。`
+          ? `已依本地檢核範本新增 ${addedCount} 條預審提問（填入 Gemini API Key 可精讀 PDF 頁碼抓漏）`
+          : `AI 書面預審完成！已從書面資料自動產出 ${addedCount} 條審查提問。`
       )
     } catch (err) {
       onNotify(`書面預審失敗：${err instanceof Error ? err.message : '請檢查 API 設定'}`)
@@ -320,17 +383,27 @@ export function LiveStudioView({
         settings,
         glossary,
       })
-      if (inquiries.length > 0) {
-        onUpdateMeeting((prev) => ({
+      let addedCount = 0
+      onUpdateMeeting((prev) => {
+        const existing = prev.reviewerInquiries || []
+        const fresh = dedupeReviewerInquiries(existing, inquiries)
+        addedCount = fresh.length
+        if (!fresh.length) return prev
+        return {
           ...prev,
-          reviewerInquiries: [...(prev.reviewerInquiries || []), ...inquiries],
+          reviewerInquiries: [
+            ...existing,
+            ...fresh.map((item, i) => ({ ...item, orderNo: existing.length + i + 1 })),
+          ],
           updatedAt: Date.now(),
-        }))
+        }
+      })
+      if (addedCount > 0) {
         setMobilePane('questions')
         onNotify(
           usedLocalFallback
-            ? `已用本地規則標記 ${inquiries.length} 條簡報疑點（設定 Gemini API Key 可自動比對 PDF 報告書抓矛盾）`
-            : `AI 已交叉比對現場簡報與書面資料，產出 ${inquiries.length} 條精準提問！`
+            ? `已用本地規則標記 ${addedCount} 條簡報疑點（設定 Gemini API Key 可自動比對 PDF 報告書抓矛盾）`
+            : `AI 已交叉比對現場簡報與書面資料，產出 ${addedCount} 條精準提問！`
         )
       } else {
         onNotify('比對完成，目前未偵測到新的未追蹤疑點，也可點逐字稿旁的「標記疑點提問」手動加入。')
@@ -352,6 +425,7 @@ export function LiveStudioView({
       const { refinedEntries, newQuestions, usedLocalFallback } =
         await extractQuestionsFromLiveTranscript({ meeting, settings, glossary })
 
+      let addedCount = 0
       onUpdateMeeting((prev) => {
         let updatedTranscript = prev.transcript
         if (refinedEntries?.length) {
@@ -363,19 +437,24 @@ export function LiveStudioView({
               : item
           })
         }
+        const fresh = dedupeQuestions(prev.questions, newQuestions)
+        addedCount = fresh.length
         return {
           ...prev,
           transcript: updatedTranscript,
-          questions: [...prev.questions, ...newQuestions],
+          questions: [
+            ...prev.questions,
+            ...fresh.map((q, i) => ({ ...q, orderNo: prev.questions.length + i + 1 })),
+          ],
           updatedAt: Date.now(),
         }
       })
 
-      if (newQuestions.length > 0) {
+      if (addedCount > 0) {
         onNotify(
           usedLocalFallback
-            ? `已用本地智慧規則抽取 ${newQuestions.length} 項委員提問（填入 Gemini API Key 可享更精準 AI 精修）`
-            : `AI 已精修逐字稿並新增 ${newQuestions.length} 項委員提問與回覆草稿！`
+            ? `已用本地智慧規則抽取 ${addedCount} 項委員提問（填入 Gemini API Key 可享更精準 AI 精修）`
+            : `AI 已精修逐字稿並新增 ${addedCount} 項委員提問與回覆草稿！`
         )
         setMobilePane('questions')
       } else {
@@ -738,7 +817,7 @@ export function LiveStudioView({
             <div className="pane-title">
               {isReviewerMode ? '現場簡報逐字稿' : '即時逐字稿'}
               <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-muted)' }}>
-                （共 {meeting.transcript.length} 段）
+                （{filteredTranscript.length === meeting.transcript.length ? `共 ${meeting.transcript.length} 段` : `${filteredTranscript.length} / ${meeting.transcript.length} 段`}）
               </span>
             </div>
             <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
@@ -752,8 +831,57 @@ export function LiveStudioView({
             </span>
           </div>
 
+          {meeting.transcript.length > 0 && (
+            <div className="transcript-filter-bar">
+              <div className="search-input-wrap">
+                <Search size={13} style={{ color: 'var(--ink-muted)', flexShrink: 0 }} />
+                <input
+                  id="input-transcript-search"
+                  aria-label="搜尋逐字稿關鍵字或發言人"
+                  value={transcriptQuery}
+                  onChange={(e) => setTranscriptQuery(e.target.value)}
+                  placeholder="搜尋頁碼、關鍵字或發言人..."
+                />
+                {transcriptQuery && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    style={{ padding: 2 }}
+                    onClick={() => setTranscriptQuery('')}
+                    aria-label="清除搜尋"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+              <div className="filter-pills">
+                {(
+                  [
+                    ['all', '全部'],
+                    ['committee', '委員／長官'],
+                    ['whisper', '旁白'],
+                    ['team', '團隊／業務'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`filter-pill ${transcriptRoleFilter === key ? 'active' : ''}`}
+                    onClick={() => setTranscriptRoleFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {isRecordingHere && !followEnd && (
-            <button type="button" className="btn btn-primary btn-xs follow-latest" onClick={() => setFollowEnd(true)}>
+            <button
+              type="button"
+              className="btn btn-primary btn-xs follow-latest"
+              onClick={() => setPausedFollowMeetingId(null)}
+            >
               回到最新一段
             </button>
           )}
@@ -763,8 +891,8 @@ export function LiveStudioView({
               const el = e.currentTarget
               const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 160
               // Only scrolling up means reading back; a taller new line also moves the end away
-              if (nearEnd) setFollowEnd(true)
-              else if (el.scrollTop < lastScrollTopRef.current - 4) setFollowEnd(false)
+              if (nearEnd) setPausedFollowMeetingId(null)
+              else if (el.scrollTop < lastScrollTopRef.current - 4) setPausedFollowMeetingId(meeting.id)
               lastScrollTopRef.current = el.scrollTop
             }}
           >
@@ -788,13 +916,20 @@ export function LiveStudioView({
                     : '點擊上方「開始即時錄音」即可同步開啟即時字幕，並將整場會議錄成一個檔案，或直接在下方輸入現場重點／前往「匯入音檔」整理既有錄音。'}
                 </p>
               </div>
+            ) : filteredTranscript.length === 0 ? (
+              <div className="empty-state">
+                <Search size={24} />
+                <h3>沒有符合篩選條件的逐字稿</h3>
+                <p>請清除搜尋關鍵字或切換回「全部」角色檢視。</p>
+              </div>
             ) : (
-              meeting.transcript.map((entry) => (
+              filteredTranscript.map((entry) => (
                 <TranscriptRow
                   key={entry.id}
                   entry={entry}
                   isReviewerMode={isReviewerMode}
                   playable={Boolean(activeAudioUrl)}
+                  isCurrentPlayback={entry.id === activePlaybackEntryId}
                   actions={actions}
                 />
               ))
@@ -921,7 +1056,7 @@ export function LiveStudioView({
                     <QuestionCard
                       key={q.id}
                       question={q}
-                      transcript={meeting.transcript}
+                      evidenceEntry={questionEvidenceMap.get(q.id)}
                       playable={Boolean(activeAudioUrl)}
                       isGenerating={generatingReplyId === q.id}
                       actions={actions}

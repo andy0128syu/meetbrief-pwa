@@ -56,6 +56,21 @@ export function encodeWav(parts: Int16Array[]): Blob {
   return new Blob([header, ...(parts as Int16Array<ArrayBuffer>[])], { type: 'audio/wav' })
 }
 
+export function computePcmRms(samples: Int16Array): number {
+  if (!samples.length) return 0
+  let sumSq = 0
+  for (let i = 0; i < samples.length; i += 1) {
+    const norm = samples[i] / 32768
+    sumSq += norm * norm
+  }
+  return Math.sqrt(sumSq / samples.length)
+}
+
+/** True when a PCM window has essentially no speech energy, avoiding wasted AI calls and silence hallucinations. */
+export function isSilentPcm(samples: Int16Array, rmsThreshold = 0.004): boolean {
+  return computePcmRms(samples) < rmsThreshold
+}
+
 export interface AudioWindow {
   /** Seconds since the start of this recording, pauses excluded. */
   startSec: number

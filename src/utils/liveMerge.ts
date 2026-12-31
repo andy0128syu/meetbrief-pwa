@@ -1,4 +1,5 @@
 import type { AudioSegmentRecord, CommitteeQuestion, Meeting, TranscriptEntry } from '../types/meeting'
+import { dedupeQuestions } from './dedupe'
 
 function mergeByTime(kept: TranscriptEntry[], added: TranscriptEntry[]): TranscriptEntry[] {
   return [...kept, ...added].sort((a, b) => a.timestampSec - b.timestampSec)
@@ -23,12 +24,13 @@ export function applyLiveTranscript(
           t.timestampSec >= range.endSec
       )
     : meeting.transcript
+  const uniqueQuestions = dedupeQuestions(meeting.questions, questions)
   return {
     ...meeting,
     transcript: mergeByTime(kept, entries),
     questions: [
       ...meeting.questions,
-      ...questions.map((q, i) => ({ ...q, orderNo: meeting.questions.length + i + 1 })),
+      ...uniqueQuestions.map((q, i) => ({ ...q, orderNo: meeting.questions.length + i + 1 })),
     ],
     updatedAt: Date.now(),
   }

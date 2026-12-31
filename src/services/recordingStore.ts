@@ -1,5 +1,6 @@
 import { db } from '../db/database'
 import type { AudioSegmentRecord } from '../types/meeting'
+import { mixToMono } from '../utils/audioSplit'
 import { generateId } from '../utils/format'
 import { PCM_RATE, encodeWav } from '../utils/pcm'
 
@@ -90,7 +91,8 @@ export async function mergeSegments(
     const audio = await decoder.decodeAudioData(await seg.blob.arrayBuffer()).catch(() => {
       throw new Error(`此瀏覽器無法讀取「${seg.fileName}」`)
     })
-    parts.push(Int16Array.from(audio.getChannelData(0), (v) => Math.max(-1, Math.min(1, v)) * 32767))
+    const mono = mixToMono(audio)
+    parts.push(Int16Array.from(mono, (v) => Math.max(-1, Math.min(1, v)) * 32767))
     onProgress(i + 1)
   }
   const blob = encodeWav(parts)

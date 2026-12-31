@@ -11,17 +11,28 @@ const pairs = (text: string) => {
 const MIN_QUOTE = 4
 const MIN_OVERLAP = 0.7
 
-const cache = new WeakMap<TranscriptEntry[], { texts: string[]; found: Map<string, TranscriptEntry | null> }>()
+// Per-entry WeakMap avoids re-normalizing 1,000+ unchanged transcript rows on every new caption
+const normalizedEntryCache = new WeakMap<TranscriptEntry, string>()
+const transcriptCache = new WeakMap<TranscriptEntry[], { texts: string[]; found: Map<string, TranscriptEntry | null> }>()
+
+function getNormalizedText(entry: TranscriptEntry): string {
+  let cached = normalizedEntryCache.get(entry)
+  if (cached === undefined) {
+    cached = normalize(entry.text)
+    normalizedEntryCache.set(entry, cached)
+  }
+  return cached
+}
 
 /**
  * Finds the transcript entry a quote was taken from, so a claim by the AI can be
  * checked against what was said. Null means nobody said it, as far as we know.
  */
 export function locateQuote(transcript: TranscriptEntry[], quote: string, nearSec = 0): TranscriptEntry | null {
-  let known = cache.get(transcript)
+  let known = transcriptCache.get(transcript)
   if (!known) {
-    known = { texts: transcript.map((t) => normalize(t.text)), found: new Map() }
-    cache.set(transcript, known)
+    known = { texts: transcript.map(getNormalizedText), found: new Map() }
+    transcriptCache.set(transcript, known)
   }
   const key = `${nearSec}|${quote}`
   const hit = known.found.get(key)

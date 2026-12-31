@@ -222,7 +222,16 @@ export interface GlossaryTerm {
   note?: string
 }
 
+export interface TranscriptionProgressRecord {
+  segmentId: string
+  finishedPieces: number[]
+  updatedAt: number
+}
+
 export type AIProvider = 'gemini' | 'openai-compatible'
+
+export type ApiKeyStorageMode = 'local' | 'session'
+export type ThemeMode = 'light' | 'dark' | 'system'
 
 export interface AISettings {
   provider: AIProvider
@@ -236,6 +245,16 @@ export interface AISettings {
   organizationName: string
   /** Send meeting audio to the AI while recording. Off until the user turns it on. */
   liveAI: boolean
+  /** Where API keys are stored: persistent localStorage or tab-only sessionStorage. */
+  apiKeyStorage?: ApiKeyStorageMode
+  /** Preferred microphone deviceId (empty = system default). */
+  micDeviceId?: string
+  /** Conference room far-field mode: disables aggressive browser AEC/NS that clips distant voices. */
+  farFieldMode?: boolean
+  /** UI color theme (useful in dim projector rooms). */
+  theme?: ThemeMode
+  /** Export Word opinion tables in A4 landscape orientation for wider columns. */
+  docxLandscape?: boolean
 }
 
 export type ActiveTab = 'live' | 'import' | 'minutes' | 'settings'

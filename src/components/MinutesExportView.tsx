@@ -12,11 +12,10 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { type MutableRefObject, useRef, useState } from 'react'
 import type {
   AISettings,
   ActionItem,
-  AudioSegmentRecord,
   CommitteeQuestion,
   GlossaryTerm,
   Meeting,
@@ -38,18 +37,22 @@ import {
   exportReviewerOpinionsToWord,
 } from '../services/exportService'
 import { generateId } from '../utils/format'
-import { useMeetingAudio } from '../hooks/useMeetingAudio'
+import type { MeetingAudio } from '../hooks/useMeetingAudio'
 import { CasePanel } from './CasePanel'
 import { CheckListPanel } from './CheckListPanel'
 import { EvidenceQuote } from './EvidenceQuote'
 import { MeetingAudioBar } from './MeetingAudioBar'
-import { ReferenceFilesPanel } from './ReferenceFilesPanel'
+import { type PdfJob, ReferenceFilesPanel } from './ReferenceFilesPanel'
 import type { LearnTerm } from './TranscriptText'
 
 interface MinutesExportViewProps {
   meeting: Meeting
   meetings: Meeting[]
-  audioSegments: AudioSegmentRecord[]
+  audio: MeetingAudio
+  pdfJob: PdfJob | null
+  onPdfJobChange: (job: PdfJob | null) => void
+  pdfAbortRef: MutableRefObject<AbortController | null>
+  onCancelPdfJob: () => void
   onUpdateMeetingById: (id: string, updater: (prev: Meeting) => Meeting) => void
   onOpenMeeting: (id: string) => void
   onCreateNextReview: () => void
@@ -79,7 +82,11 @@ const REVIEW_SEVERITIES: ReviewSeverity[] = ['高', '中', '低']
 export function MinutesExportView({
   meeting,
   meetings,
-  audioSegments,
+  audio,
+  pdfJob,
+  onPdfJobChange,
+  pdfAbortRef,
+  onCancelPdfJob,
   onUpdateMeetingById,
   onOpenMeeting,
   onCreateNextReview,
@@ -95,13 +102,13 @@ export function MinutesExportView({
 }: MinutesExportViewProps) {
   const isReviewerMode = meeting.roleMode === 'reviewer'
   const inquiries = meeting.reviewerInquiries || []
-  const audio = useMeetingAudio(audioSegments)
   const playAt = (sec: number) => {
     if (!audio.jumpTo(sec)) onNotify('這個時間點沒有對應的錄音檔')
   }
 
   const [isSummarizing, setIsSummarizing] = useState(false)
   const [isExportingWord, setIsExportingWord] = useState(false)
+  const [isExportingExcel, setIsExportingExcel] = useState(false)
   const [newRefTitle, setNewRefTitle] = useState('')
   const [newRefContent, setNewRefContent] = useState('')
   const [newActionTask, setNewActionTask] = useState('')
@@ -136,17 +143,35 @@ export function MinutesExportView({
   const handleExportWord = async () => {
     setIsExportingWord(true)
     try {
+      const opts = { landscape: settings.docxLandscape ?? true }
       if (isReviewerMode) {
-        await exportReviewerOpinionsToWord(meeting)
+        await exportReviewerOpinionsToWord(meeting, opts)
         onNotify('已匯出正式 Word (.docx) 委員審查意見單！')
       } else {
-        await exportMeetingToWord(meeting)
+        await exportMeetingToWord(meeting, opts)
         onNotify('已匯出正式 Word (.docx) 會議紀錄暨對照表！')
       }
     } catch (err) {
       onNotify(`Word 匯出失敗：${err instanceof Error ? err.message : '未知錯誤'}`)
     } finally {
       setIsExportingWord(false)
+    }
+  }
+
+  const handleExportExcel = async () => {
+    setIsExportingExcel(true)
+    try {
+      if (isReviewerMode) {
+        await exportReviewerOpinionsToExcel(meeting)
+        onNotify('已匯出 Excel (.xlsx) 委員審查意見單！')
+      } else {
+        await exportMeetingToExcel(meeting)
+        onNotify('已匯出 Excel (.xlsx) 審查意見回覆對照表！')
+      }
+    } catch (err) {
+      onNotify(`Excel 匯出失敗：${err instanceof Error ? err.message : '未知錯誤'}`)
+    } finally {
+      setIsExportingExcel(false)
     }
   }
 
@@ -290,6 +315,10 @@ export function MinutesExportView({
             settings={settings}
             glossary={glossary}
             isReviewerMode={true}
+            pdfJob={pdfJob}
+            onPdfJobChange={onPdfJobChange}
+            pdfAbortRef={pdfAbortRef}
+            onCancelPdfJob={onCancelPdfJob}
             onReferenceFileAdded={onReferenceFileAdded}
             onReferenceFileDeleted={onReferenceFileDeleted}
             onUpdateMeeting={onUpdateMeeting}
@@ -329,7 +358,7 @@ export function MinutesExportView({
                 id="btn-export-word"
                 type="button"
                 className={`btn ${isReviewerMode ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={handleExportWord}
+                onClick={() => void handleExportWord()}
                 disabled={isExportingWord}
               >
                 {isExportingWord ? <Loader2 size={15} className="spin" /> : <Download size={15} />}
@@ -339,17 +368,10 @@ export function MinutesExportView({
                 id="btn-export-excel"
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => {
-                  if (isReviewerMode) {
-                    exportReviewerOpinionsToExcel(meeting)
-                    onNotify('已匯出 Excel (.xlsx) 委員審查意見單！')
-                  } else {
-                    exportMeetingToExcel(meeting)
-                    onNotify('已匯出 Excel (.xlsx) 審查意見回覆對照表！')
-                  }
-                }}
+                disabled={isExportingExcel}
+                onClick={() => void handleExportExcel()}
               >
-                <FileSpreadsheet size={15} />
+                {isExportingExcel ? <Loader2 size={15} className="spin" /> : <FileSpreadsheet size={15} />}
                 匯出 Excel (.xlsx)
               </button>
               <button
@@ -896,6 +918,10 @@ export function MinutesExportView({
             settings={settings}
             glossary={glossary}
             isReviewerMode={false}
+            pdfJob={pdfJob}
+            onPdfJobChange={onPdfJobChange}
+            pdfAbortRef={pdfAbortRef}
+            onCancelPdfJob={onCancelPdfJob}
             onReferenceFileAdded={onReferenceFileAdded}
             onReferenceFileDeleted={onReferenceFileDeleted}
             onUpdateMeeting={onUpdateMeeting}

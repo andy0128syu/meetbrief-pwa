@@ -14,7 +14,7 @@ export interface QuestionActions {
 
 interface QuestionCardProps {
   question: CommitteeQuestion
-  transcript: TranscriptEntry[]
+  evidenceEntry?: TranscriptEntry | null
   playable: boolean
   isGenerating: boolean
   /** Must keep its identity, or every card renders again. */
@@ -23,7 +23,7 @@ interface QuestionCardProps {
 
 export const QuestionCard = memo(function QuestionCard({
   question: q,
-  transcript,
+  evidenceEntry,
   playable,
   isGenerating,
   actions,
@@ -82,7 +82,7 @@ export const QuestionCard = memo(function QuestionCard({
       />
 
       <EvidenceQuote
-        transcript={transcript}
+        resolvedEntry={evidenceEntry}
         quote={q.sourceQuote}
         nearSec={q.timestampSec}
         onPlay={actions.jump}

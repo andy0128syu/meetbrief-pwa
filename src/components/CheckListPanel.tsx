@@ -16,7 +16,17 @@ interface CheckListPanelProps {
 const PAGE = 20
 
 export function CheckListPanel({ meeting, onPlay, onUpdateMeeting, onLearnTerm, onNotify }: CheckListPanelProps) {
-  const items = useMemo(() => buildCheckList(meeting), [meeting])
+  const { transcript, questions, summary, referenceDocs } = meeting
+  const items = useMemo(
+    () => buildCheckList({ ...meeting, transcript, questions, summary, referenceDocs }),
+    // Only recompute when content inspected by buildCheckList actually changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [transcript, questions, summary, referenceDocs]
+  )
+  const transcriptById = useMemo(
+    () => new Map(transcript.map((t) => [t.id, t])),
+    [transcript]
+  )
   const [kind, setKind] = useState<CheckKind | null>(null)
   const [limit, setLimit] = useState(PAGE)
   const checked = new Set(meeting.checkedKeys || [])
@@ -69,7 +79,7 @@ export function CheckListPanel({ meeting, onPlay, onUpdateMeeting, onLearnTerm, 
       )}
 
       {shown.slice(0, limit).map((item) => {
-        const entry = item.entryId ? meeting.transcript.find((t) => t.id === item.entryId) : undefined
+        const entry = item.entryId ? transcriptById.get(item.entryId) : undefined
         return (
           <div key={item.key} className="check-row">
             <div style={{ flex: 1, minWidth: 0 }}>

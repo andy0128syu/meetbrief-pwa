@@ -64,7 +64,7 @@ export function ReviewerInquiryBoard({
   const [filter, setFilter] = useState<'all' | 'to-ask' | 'asked' | 'resolved'>('all')
   const [polishingId, setPolishingId] = useState<string | null>(null)
 
-  const inquiries = meeting.reviewerInquiries || []
+  const inquiries = useMemo(() => meeting.reviewerInquiries || [], [meeting.reviewerInquiries])
 
   const counts = useMemo(() => {
     const toAsk = inquiries.filter((i) => i.status === 'to-ask').length

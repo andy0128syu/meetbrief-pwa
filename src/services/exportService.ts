@@ -1,18 +1,3 @@
-import {
-  AlignmentType,
-  BorderStyle,
-  Document,
-  HeadingLevel,
-  Packer,
-  Paragraph,
-  ShadingType,
-  Table,
-  TableCell,
-  TableRow,
-  TextRun,
-  WidthType,
-} from 'docx'
-import * as XLSX from 'xlsx'
 import type { AudioSegmentRecord, GlossaryTerm, Meeting } from '../types/meeting'
 import type { CaseItem } from '../utils/cases'
 import { formatLocalDate, formatTimecode } from '../utils/format'
@@ -30,6 +15,18 @@ export function downloadBlob(blob: Blob, filename: string, keepMs = 1000): void 
 
 export function sanitizeFileName(name: string): string {
   return name.replace(/[\\/:*?"<>|]/g, '_').trim() || '會議紀錄'
+}
+
+/**
+ * Neutralizes spreadsheet formula injection (cells starting with =, +, -, @, tab, CR)
+ * while keeping empty placeholders readable.
+ */
+export function sanitizeSpreadsheetText(value: string | undefined | null, emptyFallback = '—'): string {
+  const text = (value ?? '').trim()
+  if (!text) return emptyFallback
+  if (text === '-') return emptyFallback
+  if (/^[=+\-@\t\r]/.test(text)) return `'${text}`
+  return text
 }
 
 export function downloadRecording(meeting: Meeting, segment: AudioSegmentRecord): void {
@@ -118,23 +115,25 @@ export function exportMeetingToMarkdown(meeting: Meeting): void {
   downloadBlob(blob, `${sanitizeFileName(meeting.title)}_${meeting.dateStr}.md`)
 }
 
-export function exportMeetingToExcel(meeting: Meeting): void {
+export async function exportMeetingToExcel(meeting: Meeting): Promise<void> {
+  const XLSX = await import('xlsx')
   const wb = XLSX.utils.book_new()
+  const cell = (v: string | undefined) => sanitizeSpreadsheetText(v)
 
   // Sheet 1: 審查意見與辦理情形對照表
   const qRows = meeting.questions.map((q) => ({
     項次: q.orderNo,
-    '委員／單位': q.speaker,
+    '委員／單位': cell(q.speaker),
     時間點: formatTimecode(q.timestampSec),
     意見分類: q.category,
-    '對應頁碼／章節': q.pageRef || '-',
-    '引用法規／版本': q.regulationRef || '-',
-    審查意見摘要: q.questionText,
-    團隊旁白線索: q.teamHint || '-',
-    現場口頭回覆要點: q.spokenReplyDraft || '-',
-    '辦理情形／書面回覆說明': q.formalResponse || '-',
-    修正頁次: q.revisedPage || '-',
-    負責組別: q.owner || '-',
+    '對應頁碼／章節': cell(q.pageRef),
+    '引用法規／版本': cell(q.regulationRef),
+    審查意見摘要: cell(q.questionText),
+    團隊旁白線索: cell(q.teamHint),
+    現場口頭回覆要點: cell(q.spokenReplyDraft),
+    '辦理情形／書面回覆說明': cell(q.formalResponse),
+    修正頁次: cell(q.revisedPage),
+    負責組別: cell(q.owner),
     狀態: statusLabel(q.status),
   }))
 
@@ -162,22 +161,22 @@ export function exportMeetingToExcel(meeting: Meeting): void {
 
   // Sheet 2: 會議摘要與待辦清單
   const summaryAoA: Array<Array<string>> = [
-    ['會議名稱', meeting.title],
-    ['計畫編號／標的', meeting.projectCode || '-'],
+    ['會議名稱', cell(meeting.title)],
+    ['計畫編號／標的', cell(meeting.projectCode)],
     ['會議類型', meeting.meetingType],
     ['日期', meeting.dateStr],
-    ['地點', meeting.location || '-'],
-    ['會議重點摘要', meeting.summary.executiveSummary || '-'],
+    ['地點', cell(meeting.location)],
+    ['會議重點摘要', cell(meeting.summary.executiveSummary)],
     [],
     ['重要決議事項'],
-    ...meeting.summary.keyDecisions.map((d, i) => [`${i + 1}`, d]),
+    ...meeting.summary.keyDecisions.map((d, i) => [`${i + 1}`, cell(d)]),
     [],
     ['期程分類', '待辦工作事項', '負責單位', '預計完成時間', '狀態'],
     ...meeting.summary.actionItems.map((a) => [
       a.horizon,
-      a.task,
-      a.owner || '-',
-      a.dueDate || '-',
+      cell(a.task),
+      cell(a.owner),
+      cell(a.dueDate),
       a.done ? '已完成' : '辦理中',
     ]),
   ]
@@ -189,12 +188,12 @@ export function exportMeetingToExcel(meeting: Meeting): void {
   const trRows = meeting.transcript.map((t, idx) => ({
     序號: idx + 1,
     時間戳: formatTimecode(t.timestampSec),
-    發言人: t.speaker,
+    發言人: cell(t.speaker),
     角色分類: t.role,
-    逐字內容: t.text,
+    逐字內容: cell(t.text),
   }))
   const wsTranscript = XLSX.utils.json_to_sheet(
-    trRows.length ? trRows : [{ 序號: 1, 時間戳: '00:00', 發言人: '-', 角色分類: '-', 逐字內容: '（尚無逐字稿）' }]
+    trRows.length ? trRows : [{ 序號: 1, 時間戳: '00:00', 發言人: '—', 角色分類: '—', 逐字內容: '（尚無逐字稿）' }]
   )
   wsTranscript['!cols'] = [{ wch: 6 }, { wch: 10 }, { wch: 14 }, { wch: 12 }, { wch: 70 }]
   XLSX.utils.book_append_sheet(wb, wsTranscript, '會議逐字稿')
@@ -207,18 +206,21 @@ export function exportMeetingToExcel(meeting: Meeting): void {
 }
 
 /** One table over all reviews of a case, for the final report to the agency. */
-export function exportCaseToExcel(projectCode: string, meetings: Meeting[], items: CaseItem[]): void {
+export async function exportCaseToExcel(projectCode: string, meetings: Meeting[], items: CaseItem[]): Promise<void> {
+  const XLSX = await import('xlsx')
+  const cell = (v: string | undefined) => sanitizeSpreadsheetText(v)
   const titles = new Map(meetings.map((m) => [m.id, m.dateStr]))
   const rows = items.map((i) => ({
     會議日期: i.dateStr,
-    會議名稱: i.meetingTitle,
+    會議名稱: cell(i.meetingTitle),
     項次: i.orderNo,
-    '委員／單位': i.speaker,
-    審查意見: i.opinion,
-    辦理情形: i.response || '-',
-    修正頁次: i.revisedPage || '-',
-    '後續審查情形（AI 比對，待確認）':
-      i.followUps.map((f) => `${titles.get(f.meetingId) ?? ''} ${f.result}${f.note ? `：${f.note}` : ''}`).join('\n') || '-',
+    '委員／單位': cell(i.speaker),
+    審查意見: cell(i.opinion),
+    辦理情形: cell(i.response),
+    修正頁次: cell(i.revisedPage),
+    '後續審查情形（AI 比對，待確認）': cell(
+      i.followUps.map((f) => `${titles.get(f.meetingId) ?? ''} ${f.result}${f.note ? `：${f.note}` : ''}`).join('\n')
+    ),
     是否結案: i.closed ? '已結案' : '未結案',
   }))
   const sheet = XLSX.utils.json_to_sheet(rows)
@@ -233,32 +235,68 @@ export function exportCaseToExcel(projectCode: string, meetings: Meeting[], item
 
 const FONT_FAMILY = 'Microsoft JhengHei'
 
-function cellParagraph(text: string, bold = false, align: (typeof AlignmentType)[keyof typeof AlignmentType] = AlignmentType.LEFT): Paragraph {
-  return new Paragraph({
-    alignment: align,
-    spacing: { before: 60, after: 60, line: 280 },
-    children: [
-      new TextRun({
-        text: text || '-',
-        bold,
-        size: 20, // 10pt
-        font: FONT_FAMILY,
-      }),
-    ],
-  })
+export interface WordExportOptions {
+  landscape?: boolean
 }
 
-const TABLE_BORDERS = {
-  top: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
-  bottom: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
-  left: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
-  right: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
-  insideHorizontal: { style: BorderStyle.SINGLE, size: 4, color: 'D8DCE3' },
-  insideVertical: { style: BorderStyle.SINGLE, size: 4, color: 'D8DCE3' },
-}
+export async function exportMeetingToWord(meeting: Meeting, options: WordExportOptions = {}): Promise<void> {
+  const docx = await import('docx')
+  const {
+    AlignmentType,
+    BorderStyle,
+    Document,
+    Footer,
+    HeadingLevel,
+    Packer,
+    PageNumber,
+    PageOrientation,
+    Paragraph,
+    ShadingType,
+    Table,
+    TableCell,
+    TableRow,
+    TextRun,
+    WidthType,
+  } = docx
 
-export async function exportMeetingToWord(meeting: Meeting): Promise<void> {
-  const children: Array<Paragraph | Table> = []
+  /** Splits newline-separated text into proper Word paragraphs so multi-line cells render cleanly. */
+  const cellParagraphs = (
+    text: string,
+    bold = false,
+    align: (typeof AlignmentType)[keyof typeof AlignmentType] = AlignmentType.LEFT
+  ) => {
+    const lines = (text || '—').split(/\r?\n/)
+    return lines.map(
+      (line, idx) =>
+        new Paragraph({
+          alignment: align,
+          spacing: {
+            before: idx === 0 ? 60 : 20,
+            after: idx === lines.length - 1 ? 60 : 20,
+            line: 280,
+          },
+          children: [
+            new TextRun({
+              text: line || ' ',
+              bold,
+              size: 20, // 10pt
+              font: FONT_FAMILY,
+            }),
+          ],
+        })
+    )
+  }
+
+  const TABLE_BORDERS = {
+    top: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
+    bottom: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
+    left: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
+    right: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
+    insideHorizontal: { style: BorderStyle.SINGLE, size: 4, color: 'D8DCE3' },
+    insideVertical: { style: BorderStyle.SINGLE, size: 4, color: 'D8DCE3' },
+  }
+
+  const children: Array<InstanceType<typeof Paragraph> | InstanceType<typeof Table>> = []
 
   // Document Title
   children.push(
@@ -300,20 +338,20 @@ export async function exportMeetingToWord(meeting: Meeting): Promise<void> {
             new TableCell({
               width: { size: 18, type: WidthType.PERCENTAGE },
               shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
-              children: [cellParagraph('計畫編號／標的', true)],
+              children: cellParagraphs('計畫編號／標的', true),
             }),
             new TableCell({
               width: { size: 32, type: WidthType.PERCENTAGE },
-              children: [cellParagraph(meeting.projectCode || '-')],
+              children: cellParagraphs(meeting.projectCode || '—'),
             }),
             new TableCell({
               width: { size: 18, type: WidthType.PERCENTAGE },
               shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
-              children: [cellParagraph('會議日期', true)],
+              children: cellParagraphs('會議日期', true),
             }),
             new TableCell({
               width: { size: 32, type: WidthType.PERCENTAGE },
-              children: [cellParagraph(meeting.dateStr)],
+              children: cellParagraphs(meeting.dateStr),
             }),
           ],
         }),
@@ -321,14 +359,14 @@ export async function exportMeetingToWord(meeting: Meeting): Promise<void> {
           children: [
             new TableCell({
               shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
-              children: [cellParagraph('會議類型', true)],
+              children: cellParagraphs('會議類型', true),
             }),
-            new TableCell({ children: [cellParagraph(meeting.meetingType)] }),
+            new TableCell({ children: cellParagraphs(meeting.meetingType) }),
             new TableCell({
               shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
-              children: [cellParagraph('會議地點', true)],
+              children: cellParagraphs('會議地點', true),
             }),
-            new TableCell({ children: [cellParagraph(meeting.location || '-')] }),
+            new TableCell({ children: cellParagraphs(meeting.location || '—') }),
           ],
         }),
       ],
@@ -346,10 +384,13 @@ export async function exportMeetingToWord(meeting: Meeting): Promise<void> {
           new TextRun({ text: '一、會議重點摘要', bold: true, size: 24, color: '1B4D7A', font: FONT_FAMILY }),
         ],
       }),
-      new Paragraph({
-        spacing: { after: 160, line: 320 },
-        children: [new TextRun({ text: meeting.summary.executiveSummary, size: 21, font: FONT_FAMILY })],
-      })
+      ...meeting.summary.executiveSummary.split(/\r?\n/).map(
+        (line) =>
+          new Paragraph({
+            spacing: { after: 120, line: 320 },
+            children: [new TextRun({ text: line, size: 21, font: FONT_FAMILY })],
+          })
+      )
     )
   }
 
@@ -400,7 +441,7 @@ export async function exportMeetingToWord(meeting: Meeting): Promise<void> {
     { label: '修正頁次', width: 10 },
   ]
 
-  const tableRows: TableRow[] = [
+  const tableRows: Array<InstanceType<typeof TableRow>> = [
     new TableRow({
       tableHeader: true,
       children: headerCells.map(
@@ -423,16 +464,16 @@ export async function exportMeetingToWord(meeting: Meeting): Promise<void> {
   ]
 
   for (const q of meeting.questions) {
-    const refCombined = [q.pageRef, q.regulationRef].filter(Boolean).join('\n') || '-'
+    const refCombined = [q.pageRef, q.regulationRef].filter(Boolean).join('\n') || '—'
     tableRows.push(
       new TableRow({
         children: [
-          new TableCell({ children: [cellParagraph(String(q.orderNo), true, AlignmentType.CENTER)] }),
-          new TableCell({ children: [cellParagraph(`${q.speaker}\n[${q.category}]`)] }),
-          new TableCell({ children: [cellParagraph(refCombined)] }),
-          new TableCell({ children: [cellParagraph(q.questionText)] }),
-          new TableCell({ children: [cellParagraph(q.formalResponse || q.spokenReplyDraft || '辦理中')] }),
-          new TableCell({ children: [cellParagraph(q.revisedPage || '-', false, AlignmentType.CENTER)] }),
+          new TableCell({ children: cellParagraphs(String(q.orderNo), true, AlignmentType.CENTER) }),
+          new TableCell({ children: cellParagraphs(`${q.speaker}\n[${q.category}]`) }),
+          new TableCell({ children: cellParagraphs(refCombined) }),
+          new TableCell({ children: cellParagraphs(q.questionText) }),
+          new TableCell({ children: cellParagraphs(q.formalResponse || q.spokenReplyDraft || '辦理中') }),
+          new TableCell({ children: cellParagraphs(q.revisedPage || '—', false, AlignmentType.CENTER) }),
         ],
       })
     )
@@ -466,7 +507,7 @@ export async function exportMeetingToWord(meeting: Meeting): Promise<void> {
               (title) =>
                 new TableCell({
                   shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
-                  children: [cellParagraph(title, true, AlignmentType.CENTER)],
+                  children: cellParagraphs(title, true, AlignmentType.CENTER),
                 })
             ),
           }),
@@ -474,10 +515,10 @@ export async function exportMeetingToWord(meeting: Meeting): Promise<void> {
             (a) =>
               new TableRow({
                 children: [
-                  new TableCell({ children: [cellParagraph(a.horizon, true, AlignmentType.CENTER)] }),
-                  new TableCell({ children: [cellParagraph(a.task)] }),
-                  new TableCell({ children: [cellParagraph(a.owner || '-', false, AlignmentType.CENTER)] }),
-                  new TableCell({ children: [cellParagraph(a.dueDate || '-', false, AlignmentType.CENTER)] }),
+                  new TableCell({ children: cellParagraphs(a.horizon, true, AlignmentType.CENTER) }),
+                  new TableCell({ children: cellParagraphs(a.task) }),
+                  new TableCell({ children: cellParagraphs(a.owner || '—', false, AlignmentType.CENTER) }),
+                  new TableCell({ children: cellParagraphs(a.dueDate || '—', false, AlignmentType.CENTER) }),
                 ],
               })
           ),
@@ -486,8 +527,37 @@ export async function exportMeetingToWord(meeting: Meeting): Promise<void> {
     )
   }
 
+  const landscape = options.landscape ?? true
   const doc = new Document({
-    sections: [{ properties: {}, children }],
+    sections: [
+      {
+        properties: {
+          page: {
+            size: {
+              orientation: landscape ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
+            },
+            margin: { top: 900, right: 900, bottom: 900, left: 900 },
+          },
+        },
+        footers: {
+          default: new Footer({
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                children: [
+                  new TextRun({ text: `${meeting.title}　第 `, size: 18, color: '718096', font: FONT_FAMILY }),
+                  new TextRun({ children: [PageNumber.CURRENT], size: 18, color: '718096', font: FONT_FAMILY }),
+                  new TextRun({ text: ' 頁／共 ', size: 18, color: '718096', font: FONT_FAMILY }),
+                  new TextRun({ children: [PageNumber.TOTAL_PAGES], size: 18, color: '718096', font: FONT_FAMILY }),
+                  new TextRun({ text: ' 頁', size: 18, color: '718096', font: FONT_FAMILY }),
+                ],
+              }),
+            ],
+          }),
+        },
+        children,
+      },
+    ],
   })
 
   const blob = await Packer.toBlob(doc)
@@ -541,7 +611,9 @@ export function exportReviewerOpinionsToMarkdown(meeting: Meeting): void {
   downloadBlob(blob, `${sanitizeFileName(meeting.title)}_委員審查意見單_${meeting.dateStr}.md`)
 }
 
-export function exportReviewerOpinionsToExcel(meeting: Meeting): void {
+export async function exportReviewerOpinionsToExcel(meeting: Meeting): Promise<void> {
+  const XLSX = await import('xlsx')
+  const cell = (v: string | undefined) => sanitizeSpreadsheetText(v)
   const wb = XLSX.utils.book_new()
   const inquiries = meeting.reviewerInquiries || []
 
@@ -550,11 +622,11 @@ export function exportReviewerOpinionsToExcel(meeting: Meeting): void {
     意見分類: item.category,
     風險等級: item.severity,
     來源: item.source === 'pre-review' ? '會前書面預審' : item.source === 'live-cross-check' ? '現場交叉比對' : '手動記疑點',
-    '對應頁碼／章節': item.pageRef || '-',
-    '書面／口頭依據與疑點': item.evidenceGap || '-',
-    現場口頭提問稿: item.questionDraft || '-',
-    委員正式審查意見: item.formalComment || '-',
-    簡報單位現場回應紀錄: item.presenterReply || '-',
+    '對應頁碼／章節': cell(item.pageRef),
+    '書面／口頭依據與疑點': cell(item.evidenceGap),
+    現場口頭提問稿: cell(item.questionDraft),
+    委員正式審查意見: cell(item.formalComment),
+    簡報單位現場回應紀錄: cell(item.presenterReply),
     狀態: reviewerStatusLabel(item.status),
   }))
 
@@ -582,9 +654,66 @@ export function exportReviewerOpinionsToExcel(meeting: Meeting): void {
   downloadBlob(blob, `${sanitizeFileName(meeting.title)}_委員審查意見單_${meeting.dateStr}.xlsx`)
 }
 
-export async function exportReviewerOpinionsToWord(meeting: Meeting): Promise<void> {
+export async function exportReviewerOpinionsToWord(
+  meeting: Meeting,
+  options: WordExportOptions = {}
+): Promise<void> {
+  const docx = await import('docx')
+  const {
+    AlignmentType,
+    BorderStyle,
+    Document,
+    Footer,
+    Packer,
+    PageNumber,
+    PageOrientation,
+    Paragraph,
+    ShadingType,
+    Table,
+    TableCell,
+    TableRow,
+    TextRun,
+    WidthType,
+  } = docx
+
+  const cellParagraphs = (
+    text: string,
+    bold = false,
+    align: (typeof AlignmentType)[keyof typeof AlignmentType] = AlignmentType.LEFT
+  ) => {
+    const lines = (text || '—').split(/\r?\n/)
+    return lines.map(
+      (line, idx) =>
+        new Paragraph({
+          alignment: align,
+          spacing: {
+            before: idx === 0 ? 60 : 20,
+            after: idx === lines.length - 1 ? 60 : 20,
+            line: 280,
+          },
+          children: [
+            new TextRun({
+              text: line || ' ',
+              bold,
+              size: 20,
+              font: FONT_FAMILY,
+            }),
+          ],
+        })
+    )
+  }
+
+  const TABLE_BORDERS = {
+    top: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
+    bottom: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
+    left: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
+    right: { style: BorderStyle.SINGLE, size: 4, color: 'C8CDD5' },
+    insideHorizontal: { style: BorderStyle.SINGLE, size: 4, color: 'D8DCE3' },
+    insideVertical: { style: BorderStyle.SINGLE, size: 4, color: 'D8DCE3' },
+  }
+
   const inquiries = meeting.reviewerInquiries || []
-  const children: Array<Paragraph | Table> = []
+  const children: Array<InstanceType<typeof Paragraph> | InstanceType<typeof Table>> = []
 
   children.push(
     new Paragraph({
@@ -624,20 +753,20 @@ export async function exportReviewerOpinionsToWord(meeting: Meeting): Promise<vo
             new TableCell({
               width: { size: 18, type: WidthType.PERCENTAGE },
               shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
-              children: [cellParagraph('計畫編號／標的', true)],
+              children: cellParagraphs('計畫編號／標的', true),
             }),
             new TableCell({
               width: { size: 32, type: WidthType.PERCENTAGE },
-              children: [cellParagraph(meeting.projectCode || '-')],
+              children: cellParagraphs(meeting.projectCode || '—'),
             }),
             new TableCell({
               width: { size: 18, type: WidthType.PERCENTAGE },
               shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
-              children: [cellParagraph('審查日期', true)],
+              children: cellParagraphs('審查日期', true),
             }),
             new TableCell({
               width: { size: 32, type: WidthType.PERCENTAGE },
-              children: [cellParagraph(meeting.dateStr)],
+              children: cellParagraphs(meeting.dateStr),
             }),
           ],
         }),
@@ -645,14 +774,14 @@ export async function exportReviewerOpinionsToWord(meeting: Meeting): Promise<vo
           children: [
             new TableCell({
               shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
-              children: [cellParagraph('會議類型', true)],
+              children: cellParagraphs('會議類型', true),
             }),
-            new TableCell({ children: [cellParagraph(meeting.meetingType)] }),
+            new TableCell({ children: cellParagraphs(meeting.meetingType) }),
             new TableCell({
               shading: { fill: 'EDF2F7', type: ShadingType.CLEAR },
-              children: [cellParagraph('會議地點', true)],
+              children: cellParagraphs('會議地點', true),
             }),
-            new TableCell({ children: [cellParagraph(meeting.location || '-')] }),
+            new TableCell({ children: cellParagraphs(meeting.location || '—') }),
           ],
         }),
       ],
@@ -668,7 +797,7 @@ export async function exportReviewerOpinionsToWord(meeting: Meeting): Promise<vo
     { label: '簡報單位現場回應紀錄', width: 28 },
   ]
 
-  const rows: TableRow[] = [
+  const rows: Array<InstanceType<typeof TableRow>> = [
     new TableRow({
       tableHeader: true,
       children: headers.map(
@@ -691,16 +820,16 @@ export async function exportReviewerOpinionsToWord(meeting: Meeting): Promise<vo
   ]
 
   for (const item of inquiries) {
-    const commentText = item.formalComment || item.questionDraft || '-'
+    const commentText = item.formalComment || item.questionDraft || '—'
     const fullComment = item.evidenceGap ? `${commentText}\n（依據：${item.evidenceGap}）` : commentText
     rows.push(
       new TableRow({
         children: [
-          new TableCell({ children: [cellParagraph(String(item.orderNo), true, AlignmentType.CENTER)] }),
-          new TableCell({ children: [cellParagraph(`${item.category}\n風險：${item.severity}`, false, AlignmentType.CENTER)] }),
-          new TableCell({ children: [cellParagraph(item.pageRef || '-')] }),
-          new TableCell({ children: [cellParagraph(fullComment)] }),
-          new TableCell({ children: [cellParagraph(item.presenterReply || '（待紀錄）')] }),
+          new TableCell({ children: cellParagraphs(String(item.orderNo), true, AlignmentType.CENTER) }),
+          new TableCell({ children: cellParagraphs(`${item.category}\n風險：${item.severity}`, false, AlignmentType.CENTER) }),
+          new TableCell({ children: cellParagraphs(item.pageRef || '—') }),
+          new TableCell({ children: cellParagraphs(fullComment) }),
+          new TableCell({ children: cellParagraphs(item.presenterReply || '（待紀錄）') }),
         ],
       })
     )
@@ -714,8 +843,38 @@ export async function exportReviewerOpinionsToWord(meeting: Meeting): Promise<vo
     })
   )
 
-  const doc = new Document({ sections: [{ properties: {}, children }] })
+  const landscape = options.landscape ?? true
+  const doc = new Document({
+    sections: [
+      {
+        properties: {
+          page: {
+            size: {
+              orientation: landscape ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
+            },
+            margin: { top: 900, right: 900, bottom: 900, left: 900 },
+          },
+        },
+        footers: {
+          default: new Footer({
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                children: [
+                  new TextRun({ text: `${meeting.title}　委員審查意見單　第 `, size: 18, color: '718096', font: FONT_FAMILY }),
+                  new TextRun({ children: [PageNumber.CURRENT], size: 18, color: '718096', font: FONT_FAMILY }),
+                  new TextRun({ text: ' 頁／共 ', size: 18, color: '718096', font: FONT_FAMILY }),
+                  new TextRun({ children: [PageNumber.TOTAL_PAGES], size: 18, color: '718096', font: FONT_FAMILY }),
+                  new TextRun({ text: ' 頁', size: 18, color: '718096', font: FONT_FAMILY }),
+                ],
+              }),
+            ],
+          }),
+        },
+        children,
+      },
+    ],
+  })
   const blob = await Packer.toBlob(doc)
   downloadBlob(blob, `${sanitizeFileName(meeting.title)}_委員審查意見單_${meeting.dateStr}.docx`)
 }
-

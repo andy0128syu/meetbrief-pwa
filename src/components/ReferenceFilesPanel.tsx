@@ -6,8 +6,9 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { type MutableRefObject, useRef, useState } from 'react'
 import { db } from '../db/database'
 import type {
   AISettings,
@@ -17,7 +18,17 @@ import type {
   ReferenceFileRecord,
 } from '../types/meeting'
 import { digestReferenceFile, hasConfiguredAIKey, runPreMeetingPDFReview } from '../services/aiService'
+import { isAbortError } from '../services/geminiClient'
+import { dedupeReviewerInquiries } from '../utils/dedupe'
 import { formatFileSize, generateId } from '../utils/format'
+
+export interface PdfJob {
+  meetingId: string
+  kind: 'pre-review' | 'digest'
+  fileId?: string
+  stage: string
+  percent: number
+}
 
 interface ReferenceFilesPanelProps {
   meeting: Meeting
@@ -25,6 +36,10 @@ interface ReferenceFilesPanelProps {
   settings: AISettings
   glossary: GlossaryTerm[]
   isReviewerMode: boolean
+  pdfJob: PdfJob | null
+  onPdfJobChange: (job: PdfJob | null) => void
+  pdfAbortRef: MutableRefObject<AbortController | null>
+  onCancelPdfJob: () => void
   onReferenceFileAdded: (file: ReferenceFileRecord) => void
   onReferenceFileDeleted: (id: string) => void
   onUpdateMeeting: (updater: (prev: Meeting) => Meeting) => void
@@ -40,6 +55,10 @@ export function ReferenceFilesPanel({
   settings,
   glossary,
   isReviewerMode,
+  pdfJob,
+  onPdfJobChange,
+  pdfAbortRef,
+  onCancelPdfJob,
   onReferenceFileAdded,
   onReferenceFileDeleted,
   onUpdateMeeting,
@@ -49,11 +68,11 @@ export function ReferenceFilesPanel({
   const inputRef = useRef<HTMLInputElement | null>(null)
   const [docKind, setDocKind] = useState<ReferenceDocKind>('報告書')
   const [isDragging, setIsDragging] = useState(false)
-  const [isAuditing, setIsAuditing] = useState(false)
-  const [progressStage, setProgressStage] = useState('')
-  const [progressPercent, setProgressPercent] = useState(0)
-  const [digestingId, setDigestingId] = useState<string | null>(null)
   const [auditError, setAuditError] = useState<string | null>(null)
+
+  const isAuditing = pdfJob?.kind === 'pre-review'
+  const digestingId = pdfJob?.kind === 'digest' ? (pdfJob.fileId ?? null) : null
+  const isAnyPdfBusy = pdfJob !== null
 
   const handleFiles = async (files: FileList | File[]) => {
     const arr = Array.from(files)
@@ -104,27 +123,32 @@ export function ReferenceFilesPanel({
   }
 
   const handlePreReview = async () => {
+    if (isAnyPdfBusy) return
     setAuditError(null)
-    setIsAuditing(true)
-    setProgressStage('準備書面報告書與簡報資料...')
-    setProgressPercent(10)
+    const controller = new AbortController()
+    pdfAbortRef.current = controller
+    const meetingId = meeting.id
+    onPdfJobChange({ meetingId, kind: 'pre-review', stage: '準備書面報告書與簡報資料...', percent: 10 })
     try {
       const { inquiries, usedLocalFallback } = await runPreMeetingPDFReview({
         meeting,
         referenceFiles,
         settings,
         glossary,
+        signal: controller.signal,
         onProgress: (stage, pct) => {
-          setProgressStage(stage)
-          setProgressPercent(pct)
+          onPdfJobChange({ meetingId, kind: 'pre-review', stage, percent: pct })
         },
       })
 
+      let addedCount = 0
       onUpdateMeeting((prev) => {
         const existing = prev.reviewerInquiries || []
+        const fresh = dedupeReviewerInquiries(existing, inquiries)
+        addedCount = fresh.length
         const merged = [
           ...existing,
-          ...inquiries.map((item, idx) => ({ ...item, orderNo: existing.length + idx + 1 })),
+          ...fresh.map((item, idx) => ({ ...item, orderNo: existing.length + idx + 1 })),
         ]
         return {
           ...prev,
@@ -136,18 +160,21 @@ export function ReferenceFilesPanel({
 
       onNotify(
         usedLocalFallback
-          ? `已建立 ${inquiries.length} 項本地初審檢核項目（填入免費 Gemini API Key 即可精讀整份 PDF 報告書抓漏）`
-          : `AI 書面預審完成！已產出 ${inquiries.length} 條初審提問與頁碼依據。`
+          ? `已建立 ${addedCount} 項本地初審檢核項目（填入免費 Gemini API Key 即可精讀整份 PDF 報告書抓漏）`
+          : `AI 書面預審完成！已產出 ${addedCount} 條初審提問與頁碼依據。`
       )
       if (onGoToLive) onGoToLive()
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '書面預審失敗'
-      setAuditError(msg)
-      onNotify(msg)
+      if (isAbortError(err)) {
+        onNotify('已取消書面預審')
+      } else {
+        const msg = err instanceof Error ? err.message : '書面預審失敗'
+        setAuditError(msg)
+        onNotify(msg)
+      }
     } finally {
-      setIsAuditing(false)
-      setProgressStage('')
-      setProgressPercent(0)
+      if (pdfAbortRef.current === controller) pdfAbortRef.current = null
+      onPdfJobChange(null)
     }
   }
 
@@ -156,22 +183,24 @@ export function ReferenceFilesPanel({
   const undigested = referenceFiles.filter((rf) => !digestOf(rf.id)).length
 
   const handleDigest = async (rf: ReferenceFileRecord) => {
+    if (isAnyPdfBusy) return
     if (!canDigest) {
       onNotify('擷取 PDF 重點需要 Gemini API Key，請先到「設定與詞庫」填入')
       return
     }
     setAuditError(null)
-    setDigestingId(rf.id)
-    setProgressStage(`讀取「${rf.fileName}」...`)
-    setProgressPercent(10)
+    const controller = new AbortController()
+    pdfAbortRef.current = controller
+    const meetingId = meeting.id
+    onPdfJobChange({ meetingId, kind: 'digest', fileId: rf.id, stage: `讀取「${rf.fileName}」...`, percent: 10 })
     try {
       const { content, pages, incomplete } = await digestReferenceFile({
         file: rf,
         settings,
         glossary,
+        signal: controller.signal,
         onProgress: (stage, pct) => {
-          setProgressStage(stage)
-          setProgressPercent(pct)
+          onPdfJobChange({ meetingId, kind: 'digest', fileId: rf.id, stage, percent: pct })
         },
       })
       onUpdateMeeting((prev) => ({
@@ -191,11 +220,14 @@ export function ReferenceFilesPanel({
       onNotify(`已擷取 ${pages} 頁重點，之後的回覆小抄會引用並標示頁碼`)
       if (incomplete) setAuditError(`「${rf.fileName}」只讀到部分頁面（共 ${pages} 頁有內容），可稍後按「重新擷取」。`)
     } catch (err) {
-      setAuditError(err instanceof Error ? err.message : '擷取 PDF 重點失敗')
+      if (isAbortError(err)) {
+        onNotify('已取消 PDF 擷取重點')
+      } else {
+        setAuditError(err instanceof Error ? err.message : '擷取 PDF 重點失敗')
+      }
     } finally {
-      setDigestingId(null)
-      setProgressStage('')
-      setProgressPercent(0)
+      if (pdfAbortRef.current === controller) pdfAbortRef.current = null
+      onPdfJobChange(null)
     }
   }
 
@@ -256,8 +288,8 @@ export function ReferenceFilesPanel({
             id="btn-run-pdf-prereview"
             type="button"
             className="btn btn-primary btn-sm"
-            onClick={handlePreReview}
-            disabled={isAuditing || digestingId !== null || (referenceFiles.length === 0 && meeting.referenceDocs.length === 0)}
+            onClick={() => void handlePreReview()}
+            disabled={isAnyPdfBusy || (referenceFiles.length === 0 && meeting.referenceDocs.length === 0)}
           >
             {isAuditing ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
             {hasConfiguredAIKey(settings) ? 'AI 書面預審（生成初審提問）' : '建立本地預審清單'}
@@ -298,21 +330,33 @@ export function ReferenceFilesPanel({
           拖曳 PDF 報告書／簡報到此處，或點擊選擇檔案（支援同時上傳多份）
         </div>
         <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 3 }}>
-          支援 .pdf（Gemini 原生讀取圖表與頁碼，最高 2GB）與 .txt / .md / .csv 文字檔
+          支援 .pdf（Gemini 原生讀取圖表與頁碼，最高 2GB，同一工作階段會自動沿用雲端快取）與 .txt / .md / .csv 文字檔
         </div>
       </div>
 
-      {(isAuditing || digestingId !== null) && (
+      {pdfJob && (
         <div style={{ marginBottom: 14 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6, fontSize: 13 }}>
             <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <Loader2 size={14} className="spin" />
-              {progressStage}
+              {pdfJob.meetingId !== meeting.id && '另一場會議：'}
+              {pdfJob.stage}
             </span>
-            <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{progressPercent}%</span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{pdfJob.percent}%</span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                style={{ color: 'var(--danger)' }}
+                onClick={onCancelPdfJob}
+              >
+                <X size={13} />
+                取消
+              </button>
+            </div>
           </div>
           <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${progressPercent}%` }} />
+            <div className="progress-fill" style={{ width: `${pdfJob.percent}%` }} />
           </div>
         </div>
       )}
@@ -359,8 +403,8 @@ export function ReferenceFilesPanel({
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
-                  onClick={() => handleDigest(rf)}
-                  disabled={digestingId !== null || isAuditing}
+                  onClick={() => void handleDigest(rf)}
+                  disabled={isAnyPdfBusy}
                 >
                   {digestingId === rf.id ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
                   {digestOf(rf.id) ? '重新擷取' : '擷取重點'}
@@ -376,7 +420,8 @@ export function ReferenceFilesPanel({
                 <button
                   type="button"
                   className="btn btn-ghost btn-xs"
-                  onClick={() => handleDelete(rf.id)}
+                  onClick={() => void handleDelete(rf.id)}
+                  disabled={digestingId === rf.id}
                   aria-label={`移除 ${rf.fileName}`}
                 >
                   <Trash2 size={13} />

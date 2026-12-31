@@ -38,10 +38,16 @@ export function suggestCorrection(before: string, after: string): { wrong: strin
   return { wrong, right }
 }
 
-/** Applies one correction everywhere in a meeting. */
+/** Applies one correction everywhere in a meeting (transcript, questions, reviewer inquiries, and summary). */
 export function correctMeeting(meeting: Meeting, wrong: string, right: string): Meeting {
   const term: GlossaryTerm[] = [{ id: 'fix', term: right, aliases: [wrong], category: '' }]
   const fix = (text: string) => applyGlossaryCorrections(text, term)
+  const decisionQuotes = meeting.summary.decisionQuotes
+    ? Object.fromEntries(
+        Object.entries(meeting.summary.decisionQuotes).map(([k, v]) => [fix(k), fix(v)])
+      )
+    : undefined
+
   return {
     ...meeting,
     transcript: meeting.transcript.map((t) => ({ ...t, text: fix(t.text) })),
@@ -52,6 +58,25 @@ export function correctMeeting(meeting: Meeting, wrong: string, right: string): 
       formalResponse: fix(q.formalResponse),
       ...(q.sourceQuote ? { sourceQuote: fix(q.sourceQuote) } : {}),
     })),
+    ...(meeting.reviewerInquiries
+      ? {
+          reviewerInquiries: meeting.reviewerInquiries.map((ri) => ({
+            ...ri,
+            evidenceGap: fix(ri.evidenceGap),
+            questionDraft: fix(ri.questionDraft),
+            formalComment: fix(ri.formalComment),
+            presenterReply: fix(ri.presenterReply),
+          })),
+        }
+      : {}),
+    summary: {
+      ...meeting.summary,
+      executiveSummary: fix(meeting.summary.executiveSummary),
+      keyDecisions: meeting.summary.keyDecisions.map(fix),
+      ...(decisionQuotes ? { decisionQuotes } : {}),
+      policyHighlights: meeting.summary.policyHighlights.map(fix),
+      actionItems: meeting.summary.actionItems.map((a) => ({ ...a, task: fix(a.task) })),
+    },
     updatedAt: Date.now(),
   }
 }

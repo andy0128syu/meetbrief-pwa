@@ -17,6 +17,7 @@ interface TranscriptRowProps {
   entry: TranscriptEntry
   isReviewerMode: boolean
   playable: boolean
+  isCurrentPlayback?: boolean
   /** Must keep its identity, or every row renders again. */
   actions: TranscriptActions
 }
@@ -29,9 +30,19 @@ const TAG: Partial<Record<TranscriptEntry['role'], string>> = {
 }
 
 /** Memoised: a long meeting has over a thousand rows, and the page updates every second while recording. */
-export const TranscriptRow = memo(function TranscriptRow({ entry, isReviewerMode, playable, actions }: TranscriptRowProps) {
+export const TranscriptRow = memo(function TranscriptRow({
+  entry,
+  isReviewerMode,
+  playable,
+  isCurrentPlayback,
+  actions,
+}: TranscriptRowProps) {
   return (
-    <article className={`transcript-card ${entry.role === '團隊旁白' ? 'role-whisper' : ''}`}>
+    <article
+      className={`transcript-card ${entry.role === '團隊旁白' ? 'role-whisper' : ''} ${
+        isCurrentPlayback ? 'current-playback' : ''
+      }`}
+    >
       <div className="transcript-meta">
         <div className="transcript-meta-left">
           <button
