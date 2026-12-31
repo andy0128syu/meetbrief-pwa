@@ -29,10 +29,13 @@ import {
   initializeDatabaseIfEmpty,
   loadAISettings,
   migrateGlossaryTerm,
+  saveAISettings,
 } from './db/database'
 import { useLiveRecorder } from './hooks/useLiveRecorder'
 import { usePWAInstall } from './hooks/usePWAInstall'
-import { hasConfiguredAIKey } from './services/aiService'
+import { type SpeakerMark, hasConfiguredAIKey, transcribeLiveWindow } from './services/aiService'
+import { type LiveJob, type LiveStatus, LiveTranscriber } from './services/liveTranscriber'
+import { recoverInterruptedRecordings } from './services/recordingStore'
 import type {
   AISettings,
   ActiveTab,
@@ -44,6 +47,8 @@ import type {
   SpeakerRole,
 } from './types/meeting'
 import { formatLocalDate, generateId } from './utils/format'
+import { applyLiveTranscript } from './utils/liveMerge'
+import { encodeWav } from './utils/pcm'
 
 interface ActiveSpeaker {
   name: string
@@ -114,6 +119,7 @@ export default function App() {
     let mounted = true
     const boot = async () => {
       await initializeDatabaseIfEmpty()
+      const recovered = await recoverInterruptedRecordings().catch(() => 0)
       const allMeetings = await db.meetings.orderBy('updatedAt').reverse().toArray()
       const allGlossary = await db.glossary.toArray()
       if (!mounted) return
@@ -123,12 +129,13 @@ export default function App() {
         setActiveMeetingId(allMeetings[0].id)
       }
       setReady(true)
+      if (recovered > 0) showToast(`已復原 ${recovered} 筆上次未正常結束的錄音，請到「匯入音檔」查看`)
     }
     void boot()
     return () => {
       mounted = false
     }
-  }, [])
+  }, [showToast])
 
   // Load audio segments and PDF reference files for active meeting
   useEffect(() => {
@@ -218,6 +225,49 @@ export default function App() {
   const recordingMeeting = meetings.find((m) => m.id === recordingId)
   const recordingSpeaker = getSpeaker(recordingMeeting)
 
+  const liveAIReady = settings.liveAI && settings.provider === 'gemini' && Boolean(settings.geminiApiKey.trim())
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>({ busy: false, doneSec: null, error: '' })
+  const speakerMarksRef = useRef<SpeakerMark[]>([])
+
+  const processLiveJob = async (job: LiveJob) => {
+    const meeting = meetings.find((m) => m.id === job.meetingId)
+    if (!meeting) return
+    const marks = speakerMarksRef.current
+    const current = marks.filter((m) => m.sec <= job.startSec).slice(-1)
+    const during = marks.filter((m) => m.sec > job.startSec && m.sec < job.endSec)
+    const { entries, questions } = await transcribeLiveWindow({
+      audio: encodeWav([job.samples]),
+      startSec: job.startSec,
+      endSec: job.endSec,
+      meeting,
+      settings,
+      glossary,
+      speakerMarks: [...current, ...during],
+    })
+    updateMeetingById(job.meetingId, (prev) => applyLiveTranscript(prev, job, entries, questions))
+    if (questions.length > 0) showToast(`AI 即時抓到 ${questions.length} 項新提問，回覆小抄已備妥`)
+  }
+  // The transcriber outlives renders, so it always calls the latest closure
+  const processLiveJobRef = useRef(processLiveJob)
+  useEffect(() => {
+    processLiveJobRef.current = processLiveJob
+  })
+  const [liveTranscriber] = useState(
+    () => new LiveTranscriber((job) => processLiveJobRef.current(job), setLiveStatus)
+  )
+
+  const handleToggleLiveAI = () => {
+    if (settings.provider !== 'gemini' || !settings.geminiApiKey.trim()) {
+      showToast('AI 即時轉譯需要 Gemini API Key，請先到「設定與詞庫」填入')
+      return
+    }
+    const next = { ...settings, liveAI: !settings.liveAI }
+    saveAISettings(next)
+    setSettings(next)
+    if (!next.liveAI) liveTranscriber.clear()
+    showToast(next.liveAI ? '已開啟 AI 即時轉譯：錄音時會將聲音傳送給 Gemini' : '已關閉 AI 即時轉譯')
+  }
+
   // Lives at app level: switching tabs or meetings must never interrupt a recording
   const recorder = useLiveRecorder({
     glossary,
@@ -235,15 +285,34 @@ export default function App() {
         ...prev,
         durationSec: Math.max(prev.durationSec, totalSec),
       })),
+    onAudioWindow: (meetingId, window) => {
+      if (liveAIReady) liveTranscriber.enqueue({ ...window, meetingId })
+    },
+    onStopped: () => liveTranscriber.finish(),
   })
+
+  const positionRef = useRef(0)
+  useEffect(() => {
+    positionRef.current = recorder.positionSec
+  }, [recorder.positionSec])
+  useEffect(() => {
+    if (!recorder.isRecording) return
+    speakerMarksRef.current.push({
+      sec: positionRef.current,
+      name: recordingSpeaker.name,
+      role: recordingSpeaker.role,
+    })
+  }, [recorder.isRecording, recordingSpeaker.name, recordingSpeaker.role])
 
   const handleStartRecording = () => {
     if (!activeMeeting) return
     setRecordingId(activeMeeting.id)
+    speakerMarksRef.current = []
+    liveTranscriber.reset()
     void recorder.startRecording({
       meetingId: activeMeeting.id,
       startOffsetSec: activeMeeting.durationSec || 0,
-      firstSegmentNo: audioSegments.filter((seg) => seg.source === 'live-chunk').length + 1,
+      recordingNo: audioSegments.filter((seg) => seg.source === 'live-recording').length + 1,
     })
   }
 
@@ -712,6 +781,9 @@ export default function App() {
               speakerRole={getSpeaker(activeMeeting).role}
               onSpeakerChange={handleSpeakerChange}
               onStartRecording={handleStartRecording}
+              liveAI={liveAIReady}
+              liveStatus={liveStatus}
+              onToggleLiveAI={handleToggleLiveAI}
               onNotify={showToast}
               onGoToImport={() => setActiveTab('import')}
               onGoToDocs={() => setActiveTab('minutes')}

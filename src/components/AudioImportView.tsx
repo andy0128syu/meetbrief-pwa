@@ -10,12 +10,15 @@ import {
 } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { DEFAULT_PARTICIPANTS, db } from '../db/database'
+import { replaceRecordedTranscript } from '../utils/liveMerge'
 import type {
   AISettings,
   AudioSegmentRecord,
   GlossaryTerm,
   Meeting,
 } from '../types/meeting'
+import { downloadRecording } from '../services/exportService'
+import { mergeSegments } from '../services/recordingStore'
 import { hasConfiguredAIKey, transcribeAndAnalyzeAudioFile } from '../services/aiService'
 import {
   SUPPORTED_AUDIO_ACCEPT,
@@ -62,6 +65,7 @@ export function AudioImportView({
   const [progressStage, setProgressStage] = useState('')
   const [progressPercent, setProgressPercent] = useState(0)
   const [lastError, setLastError] = useState<string | null>(null)
+  const [mergedCount, setMergedCount] = useState<number | null>(null)
 
   const participants =
     meeting.participants && meeting.participants.length > 0
@@ -136,6 +140,7 @@ export function AudioImportView({
         meetingTitle: meeting.title,
         participants,
         expectedParticipantCount: expectedCount,
+        existingQuestions: meeting.questions,
         onProgress: (stage, pct) => {
           setProgressStage(stage)
           setProgressPercent(pct)
@@ -145,7 +150,14 @@ export function AudioImportView({
           onUpdateMeeting((prev) => ({
             ...prev,
             durationSec: Math.max(prev.durationSec, seg.offsetSec + seg.durationSec),
-            transcript: [...prev.transcript, ...entries],
+            transcript:
+              seg.source === 'imported-file'
+                ? [...prev.transcript, ...entries]
+                : replaceRecordedTranscript(
+                    prev.transcript,
+                    { startSec: seg.offsetSec, endSec: seg.offsetSec + seg.durationSec },
+                    entries
+                  ),
             updatedAt: Date.now(),
           }))
         },
@@ -205,15 +217,25 @@ export function AudioImportView({
     }
   }
 
-  const handleDownloadSegment = (seg: AudioSegmentRecord) => {
-    const url = URL.createObjectURL(seg.blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = seg.fileName
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  const oldChunks = audioSegments.filter((seg) => seg.source === 'live-chunk')
+
+  const handleMergeChunks = async () => {
+    setMergedCount(0)
+    try {
+      const merged = await mergeSegments(oldChunks, setMergedCount)
+      downloadRecording(meeting, merged)
+      try {
+        await db.audioSegments.put(merged)
+        onSegmentAdded(merged)
+        onNotify('已合併並下載完整錄音，也可在清單中直接做 AI 完整轉譯')
+      } catch {
+        onNotify('已下載完整錄音，但瀏覽器空間不足，未能另存在清單中')
+      }
+    } catch (err) {
+      setLastError(`合併錄音失敗：${err instanceof Error ? err.message : '未知錯誤'}`)
+    } finally {
+      setMergedCount(null)
+    }
   }
 
   const handleDeleteSegment = async (segId: string) => {
@@ -352,12 +374,26 @@ export function AudioImportView({
             <div>
               <h2 className="card-title">
                 <FileAudio size={18} />
-                本會議已儲存的錄音檔與現場備份分段（{audioSegments.length}）
+                本會議已儲存的錄音檔（{audioSegments.length}）
               </h2>
               <p className="card-subtitle">
-                包含現場每分鐘自動分段錄音與手動匯入的音檔，可單獨播放、下載原檔或送交 AI 精準轉譯。
+                現場錄音每次從開始到結束存成一個檔案，可直接下載或送交 AI 完整轉譯。
               </p>
             </div>
+            {oldChunks.length > 1 && (
+              <button
+                id="btn-merge-chunks"
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => void handleMergeChunks()}
+                disabled={mergedCount !== null}
+              >
+                {mergedCount !== null ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
+                {mergedCount !== null
+                  ? `合併中 ${mergedCount}/${oldChunks.length}`
+                  : `合併 ${oldChunks.length} 段並下載`}
+              </button>
+            )}
           </div>
 
           {audioSegments.length === 0 ? (
@@ -365,7 +401,7 @@ export function AudioImportView({
               <FileAudio size={28} />
               <h3>目前此會議尚無本地音訊檔</h3>
               <p>
-                你可從上方拖曳 .m4a、.mp3、.wav 等檔案，或在「會議現場」開始錄音，系統會自動按分鐘備份於此。
+                你可從上方拖曳 .m4a、.mp3、.wav 等檔案，或在「會議現場」開始錄音，結束後完整錄音會出現在這裡。
               </p>
             </div>
           ) : (
@@ -375,7 +411,7 @@ export function AudioImportView({
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 200, flex: 1 }}>
                     <div style={{ fontWeight: 600, fontSize: 14 }}>{seg.fileName}</div>
                     <div style={{ fontSize: 12, color: 'var(--ink-muted)', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                      <span>{seg.source === 'live-chunk' ? '現場自動分段' : '匯入音檔'}</span>
+                      <span>{seg.source === 'imported-file' ? '匯入音檔' : seg.source === 'live-chunk' ? '舊版分段' : '現場完整錄音'}</span>
                       <span>格式：{seg.mimeType}</span>
                       <span>大小：{formatFileSize(seg.sizeBytes)}</span>
                       <span>時長：{formatTimecode(seg.durationSec)}</span>
@@ -393,12 +429,12 @@ export function AudioImportView({
                       ) : (
                         <Sparkles size={14} />
                       )}
-                      AI 轉譯＆抽取委員意見
+                      {seg.source === 'imported-file' ? 'AI 轉譯＆抽取委員意見' : 'AI 完整轉譯'}
                     </button>
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      onClick={() => handleDownloadSegment(seg)}
+                      onClick={() => downloadRecording(meeting, seg)}
                     >
                       <Download size={14} />
                       下載原檔

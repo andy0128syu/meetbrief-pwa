@@ -2,6 +2,7 @@ import {
   CheckCircle2,
   Circle,
   Copy,
+  Download,
   FileAudio,
   FileSearch,
   Lightbulb,
@@ -31,6 +32,8 @@ import type {
   SpeakerRole,
   TranscriptEntry,
 } from '../types/meeting'
+import type { LiveStatus } from '../services/liveTranscriber'
+import { downloadRecording } from '../services/exportService'
 import type { LiveRecorder } from '../hooks/useLiveRecorder'
 import {
   crossCheckLivePresentationForReviewer,
@@ -55,6 +58,9 @@ interface LiveStudioViewProps {
   speakerRole: SpeakerRole
   onSpeakerChange: (name: string, role: SpeakerRole) => void
   onStartRecording: () => void
+  liveAI: boolean
+  liveStatus: LiveStatus
+  onToggleLiveAI: () => void
   onNotify: (msg: string) => void
   onGoToImport: () => void
   onGoToDocs: () => void
@@ -81,6 +87,9 @@ export function LiveStudioView({
   speakerRole,
   onSpeakerChange,
   onStartRecording,
+  liveAI,
+  liveStatus,
+  onToggleLiveAI,
   onNotify,
   onGoToImport,
   onGoToDocs,
@@ -480,7 +489,7 @@ export function LiveStudioView({
 
   const jumpAudioTo = (sec: number) => {
     if (!audioRef.current) return
-    audioRef.current.currentTime = Math.max(0, sec)
+    audioRef.current.currentTime = Math.max(0, sec - (latestSegment?.offsetSec || 0))
     audioRef.current.play().catch(() => {})
   }
 
@@ -527,6 +536,18 @@ export function LiveStudioView({
           </div>
 
           {isRecordingHere && <LevelMeter analyser={recorder.analyser} paused={recorder.isPaused} />}
+
+          <button
+            id="btn-live-ai"
+            type="button"
+            className={`btn btn-sm ${liveAI ? 'btn-primary' : 'btn-secondary'}`}
+            aria-pressed={liveAI}
+            onClick={onToggleLiveAI}
+            title="錄音時每 30～45 秒將聲音傳送給 Gemini，自動更新逐字稿並抓取提問"
+          >
+            {isRecordingHere && liveStatus.busy ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+            AI 即時轉譯：{liveAI ? '開' : '關'}
+          </button>
 
           <div className="speaker-selector">
             <select
@@ -660,6 +681,10 @@ export function LiveStudioView({
         </div>
       )}
 
+      {liveAI && liveStatus.error && (
+        <div className="notice-banner warning" role="status">{liveStatus.error}</div>
+      )}
+
       {/* Optional compact audio player when meeting has recorded/imported audio */}
       {activeAudioUrl && latestSegment && (
         <div
@@ -677,6 +702,17 @@ export function LiveStudioView({
             音訊回放：{latestSegment.fileName}
           </span>
           <audio ref={audioRef} controls src={activeAudioUrl} style={{ height: 32, flex: 1, minWidth: 220 }} />
+          {latestSegment.source !== 'live-chunk' && (
+            <button
+              id="btn-download-recording"
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => downloadRecording(meeting, latestSegment)}
+            >
+              <Download size={14} />
+              下載錄音
+            </button>
+          )}
         </div>
       )}
 
@@ -714,7 +750,13 @@ export function LiveStudioView({
               </span>
             </div>
             <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-              {recorder.speechSupported ? '瀏覽器免費即時字幕就緒' : '純錄音備份模式'}
+              {liveAI
+                ? liveStatus.doneSec !== null
+                  ? `AI 已轉譯到 ${formatTimecode(liveStatus.doneSec)}`
+                  : 'AI 即時轉譯已開啟，約 1 分鐘後出現第一段'
+                : recorder.speechSupported
+                  ? '瀏覽器字幕（僅供參考）'
+                  : '純錄音模式'}
             </span>
           </div>
 
@@ -736,7 +778,7 @@ export function LiveStudioView({
                 <p>
                   {isReviewerMode
                     ? '點擊上方「開始即時錄音」即時聆聽廠商簡報，結束或中途點擊「AI 比對報告＆產出提問」即可自動交叉核對書面 PDF 抓疑點。'
-                    : '點擊上方「開始即時錄音」即可同步開啟免費即時字幕與每分鐘自動分段存檔，或直接在下方輸入現場重點／前往「匯入音檔」整理既有錄音。'}
+                    : '點擊上方「開始即時錄音」即可同步開啟即時字幕，並將整場會議錄成一個檔案，或直接在下方輸入現場重點／前往「匯入音檔」整理既有錄音。'}
                 </p>
               </div>
             ) : (

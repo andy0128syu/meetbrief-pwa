@@ -13,10 +13,10 @@ import {
   WidthType,
 } from 'docx'
 import * as XLSX from 'xlsx'
-import type { GlossaryTerm, Meeting } from '../types/meeting'
+import type { AudioSegmentRecord, GlossaryTerm, Meeting } from '../types/meeting'
 import { formatLocalDate, formatTimecode } from '../utils/format'
 
-function downloadBlob(blob: Blob, filename: string): void {
+export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -27,8 +27,16 @@ function downloadBlob(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function sanitizeFileName(name: string): string {
+export function sanitizeFileName(name: string): string {
   return name.replace(/[\\/:*?"<>|]/g, '_').trim() || '會議紀錄'
+}
+
+export function downloadRecording(meeting: Meeting, segment: AudioSegmentRecord): void {
+  const name =
+    segment.source === 'imported-file'
+      ? segment.fileName
+      : `${sanitizeFileName(meeting.title)}_${meeting.dateStr}_${segment.fileName}`
+  downloadBlob(segment.blob, name)
 }
 
 function statusLabel(status: string): string {

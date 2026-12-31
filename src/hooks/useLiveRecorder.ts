@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { db } from '../db/database'
+import { holdRecordingLock, recordingFileName } from '../services/recordingStore'
 import type { AudioSegmentRecord, GlossaryTerm, SpeakerRole, TranscriptEntry } from '../types/meeting'
 import { applyGlossaryCorrections, generateId, getBestRecorderMimeType } from '../utils/format'
+import { type AudioWindow, createAudioWindower, createDownsampler } from '../utils/pcm'
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string
@@ -45,7 +47,7 @@ interface WakeLockSentinelLike {
 export interface RecordingTarget {
   meetingId: string
   startOffsetSec: number
-  firstSegmentNo: number
+  recordingNo: number
 }
 
 export interface UseLiveRecorderOptions {
@@ -55,9 +57,15 @@ export interface UseLiveRecorderOptions {
   onTranscriptCommit: (meetingId: string, entry: TranscriptEntry) => void
   onSegmentSaved: (segment: AudioSegmentRecord) => void
   onDurationChange: (meetingId: string, totalSec: number) => void
+  /** Consecutive pieces of the recording for live AI; startSec is a position in the meeting. */
+  onAudioWindow: (meetingId: string, window: AudioWindow) => void
+  onStopped: () => void
 }
 
 const DURATION_SAVE_INTERVAL_SEC = 15
+const BACKUP_INTERVAL_MS = 5_000
+// Speech stays clear at this rate; the browser default was about 90 MB per hour
+const AUDIO_BITS_PER_SECOND = 64_000
 
 export function useLiveRecorder(options: UseLiveRecorderOptions) {
   const [recordingMeetingId, setRecordingMeetingId] = useState<string | null>(null)
@@ -81,7 +89,7 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
   const timerRef = useRef<number | null>(null)
-  const chunkRotateTimerRef = useRef<number | null>(null)
+  const flushWindowRef = useRef<() => void>(() => {})
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null)
 
   const recordingActiveRef = useRef(false)
@@ -90,7 +98,6 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
   const accumulatedMsRef = useRef(0)
   const resumedAtRef = useRef(0)
   const lastDurationSaveRef = useRef(0)
-  const chunkIndexRef = useRef(1)
   const unsavedRef = useRef<AudioSegmentRecord[]>([])
 
   const getElapsedSec = useCallback(() => {
@@ -120,60 +127,109 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
     const handled = new Set(queue.map((item) => item.id))
     unsavedRef.current = [...failed, ...unsavedRef.current.filter((item) => !handled.has(item.id))]
     setUnsavedSegments(unsavedRef.current)
+    return !failed.includes(seg)
   }, [])
 
-  const startRecorderSegment = useCallback(
+  /** One MediaRecorder from start to stop, so the meeting ends up as a single file. */
+  const startContinuousRecorder = useCallback(
     (stream: MediaStream) => {
       const target = targetRef.current
       if (typeof MediaRecorder === 'undefined' || !target) return
       const requestedType = getBestRecorderMimeType()
+      const recorder = new MediaRecorder(stream, {
+        ...(requestedType ? { mimeType: requestedType } : {}),
+        audioBitsPerSecond: AUDIO_BITS_PER_SECOND,
+      })
+      const mimeType = (requestedType || recorder.mimeType || 'audio/webm').split(';')[0]
+      const recordingId = generateId('rec')
+      const createdAt = Date.now()
+      const releaseLock = holdRecordingLock(recordingId)
       const chunks: Blob[] = []
-      const segStart = getElapsedSec()
-
-      const recorder = requestedType
-        ? new MediaRecorder(stream, { mimeType: requestedType })
-        : new MediaRecorder(stream)
+      const backups: Promise<unknown>[] = []
+      let endSec: number | null = null
 
       recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          chunks.push(ev.data)
-        }
+        if (!ev.data?.size) return
+        chunks.push(ev.data)
+        backups.push(
+          db.recordingChunks
+            .add({
+              recordingId,
+              meetingId: target.meetingId,
+              seq: chunks.length,
+              offsetSec: target.startOffsetSec,
+              elapsedSec: endSec ?? getElapsedSec(),
+              mimeType,
+              createdAt,
+              blob: ev.data,
+            })
+            .catch(() => {
+              if (endSec === null) {
+                setStatusMessage('錄音仍在進行，但瀏覽器空間不足、無法即時備份。請勿關閉此頁，結束後立即下載錄音。')
+              }
+            })
+        )
       }
 
-      recorder.onstop = () => {
-        const type = requestedType || chunks[0]?.type || 'audio/webm'
-        const blob = new Blob(chunks, { type })
-        if (blob.size < 256) return
-        const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm'
-        const segmentNo = chunkIndexRef.current
-        chunkIndexRef.current += 1
-        void persistSegment({
-          id: generateId('seg'),
-          meetingId: target.meetingId,
-          fileName: `現場錄音分段_${String(segmentNo).padStart(2, '0')}.${ext}`,
-          mimeType: type.split(';')[0],
-          sizeBytes: blob.size,
-          durationSec: segmentDuration(),
-          offsetSec: target.startOffsetSec + segStart,
-          createdAt: Date.now(),
-          source: 'live-chunk',
-          blob,
-        })
+      recorder.onstop = async () => {
+        const blob = new Blob(chunks, { type: mimeType })
+        if (blob.size >= 256) {
+          const stored = await persistSegment({
+            id: recordingId,
+            meetingId: target.meetingId,
+            fileName: recordingFileName(target.recordingNo, mimeType),
+            mimeType,
+            sizeBytes: blob.size,
+            durationSec: Math.max(1, endSec ?? getElapsedSec()),
+            offsetSec: target.startOffsetSec,
+            createdAt,
+            source: 'live-recording',
+            blob,
+          })
+          if (!stored) return
+        }
+        await Promise.allSettled(backups)
+        await db.recordingChunks.where('recordingId').equals(recordingId).delete().catch(() => {})
+        releaseLock()
       }
 
       // Measured when stop() is called: onstop fires later, possibly after a new recording began
-      let endSec: number | null = null
-      const segmentDuration = () => Math.max(1, (endSec ?? getElapsedSec()) - segStart)
       const originalStop = recorder.stop.bind(recorder)
       recorder.stop = () => {
         endSec = getElapsedSec()
         originalStop()
       }
 
-      recorder.start(1000)
+      recorder.start(BACKUP_INTERVAL_MS)
       recorderRef.current = recorder
     },
     [getElapsedSec, persistSegment]
+  )
+
+  const startPcmCapture = useCallback(
+    async (ctx: AudioContext, source: MediaStreamAudioSourceNode, target: RecordingTarget) => {
+      if (!ctx.audioWorklet) return
+      await ctx.audioWorklet.addModule('./pcm-capture.js')
+      if (audioCtxRef.current !== ctx) return
+      const node = new AudioWorkletNode(ctx, 'pcm-capture', { channelCount: 1, channelCountMode: 'explicit' })
+      const downsample = createDownsampler(ctx.sampleRate)
+      const windower = createAudioWindower((w) =>
+        optionsRef.current.onAudioWindow(target.meetingId, {
+          ...w,
+          startSec: target.startOffsetSec + w.startSec,
+          endSec: target.startOffsetSec + w.endSec,
+        })
+      )
+      node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+        if (audioCtxRef.current !== ctx || pausedRef.current) return
+        windower.push(downsample(ev.data), getElapsedSec())
+      }
+      flushWindowRef.current = () => windower.flush(getElapsedSec())
+      source.connect(node)
+      // The node outputs silence; browsers only run nodes that lead to the destination
+      node.connect(ctx.destination)
+    },
+    [getElapsedSec]
   )
 
   const startSpeechRecognition = useCallback(() => {
@@ -239,7 +295,7 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
       recognition.start()
       recognitionRef.current = recognition
     } catch {
-      setStatusMessage('目前瀏覽器不支援免費即時字幕，已啟用純錄音分段保護模式。')
+      setStatusMessage('目前瀏覽器不支援免費即時字幕，錄音仍正常進行。')
     }
   }, [getElapsedSec])
 
@@ -257,6 +313,9 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
   }, [])
 
   const stopAllMedia = useCallback(() => {
+    const wasRecording = recordingActiveRef.current
+    if (wasRecording && !pausedRef.current) flushWindowRef.current()
+    flushWindowRef.current = () => {}
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
       try {
         recorderRef.current.stop()
@@ -276,10 +335,6 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
     if (timerRef.current) {
       window.clearInterval(timerRef.current)
       timerRef.current = null
-    }
-    if (chunkRotateTimerRef.current) {
-      window.clearInterval(chunkRotateTimerRef.current)
-      chunkRotateTimerRef.current = null
     }
     if (recognitionRef.current) {
       try {
@@ -311,6 +366,7 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
     setStatusMessage('')
     setRecordingMeetingId(null)
     setIsPaused(false)
+    if (wasRecording) optionsRef.current.onStopped()
   }, [getElapsedSec])
 
   const startRecording = useCallback(async (target: RecordingTarget) => {
@@ -334,7 +390,6 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
       })
       streamRef.current = stream
       targetRef.current = target
-      chunkIndexRef.current = target.firstSegmentNo
       accumulatedMsRef.current = 0
       resumedAtRef.current = performance.now()
       lastDurationSaveRef.current = 0
@@ -364,12 +419,15 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
         const ctx = new AudioContextCtor()
         const node = ctx.createAnalyser()
         node.fftSize = 256
-        ctx.createMediaStreamSource(stream).connect(node)
+        const source = ctx.createMediaStreamSource(stream)
+        source.connect(node)
         audioCtxRef.current = ctx
         setAnalyser(node)
+        // Only live AI depends on this; the recording itself must go on without it
+        startPcmCapture(ctx, source, target).catch(() => {})
       }
 
-      startRecorderSegment(stream)
+      startContinuousRecorder(stream)
       startSpeechRecognition()
 
       timerRef.current = window.setInterval(() => {
@@ -382,18 +440,10 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
         }
       }, 1000)
 
-      // Rotate and persist audio chunk to IndexedDB every 60 seconds for crash safety
-      chunkRotateTimerRef.current = window.setInterval(() => {
-        if (!pausedRef.current && recorderRef.current && recorderRef.current.state === 'recording' && streamRef.current) {
-          recorderRef.current.stop()
-          startRecorderSegment(streamRef.current)
-        }
-      }, 60_000)
-
       setStatusMessage(
         speechSupported
-          ? '錄音中：即時字幕與每分鐘自動分段備份已啟動。可切換到其他分頁或會議，錄音不會中斷。'
-          : '錄音中：每分鐘自動分段備份已啟動（此瀏覽器無內建字幕，可隨時用 AI 轉譯音檔）'
+          ? '錄音中：整場會議會存成一個檔案，並每 5 秒自動備份。可切換到其他分頁或會議，錄音不會中斷。'
+          : '錄音中：整場會議會存成一個檔案，並每 5 秒自動備份（此瀏覽器無內建字幕，可開啟 AI 即時轉譯）'
       )
     } catch (err) {
       stopAllMedia()
@@ -402,11 +452,12 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
     } finally {
       startingRef.current = false
     }
-  }, [getElapsedSec, requestWakeLock, speechSupported, startRecorderSegment, startSpeechRecognition, stopAllMedia])
+  }, [getElapsedSec, requestWakeLock, speechSupported, startContinuousRecorder, startPcmCapture, startSpeechRecognition, stopAllMedia])
 
   const togglePause = useCallback(() => {
     if (!recordingActiveRef.current) return
     if (!pausedRef.current) {
+      flushWindowRef.current()
       accumulatedMsRef.current += performance.now() - resumedAtRef.current
       pausedRef.current = true
       setIsPaused(true)
@@ -453,7 +504,9 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
   useEffect(() => {
     if (!isRecording) return
     const onVisible = () => {
-      if (document.visibilityState === 'visible') requestWakeLock()
+      if (document.visibilityState !== 'visible') return
+      requestWakeLock()
+      audioCtxRef.current?.resume().catch(() => {})
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)

@@ -6,6 +6,7 @@ import type {
   Meeting,
   Participant,
   ParticipantPreset,
+  RecordingChunk,
   ReferenceFileRecord,
 } from '../types/meeting'
 import { formatLocalDate } from '../utils/format'
@@ -15,6 +16,7 @@ class MeetBriefDB extends Dexie {
   audioSegments!: Table<AudioSegmentRecord, string>
   glossary!: Table<GlossaryTerm, string>
   referenceFiles!: Table<ReferenceFileRecord, string>
+  recordingChunks!: Table<RecordingChunk, number>
 
   constructor() {
     super('MeetBriefLocalDB')
@@ -29,6 +31,7 @@ class MeetBriefDB extends Dexie {
       glossary: 'id, term, category',
       referenceFiles: 'id, meetingId, createdAt, docKind',
     })
+    this.version(3).stores({ recordingChunks: '++key, recordingId' })
   }
 }
 
@@ -44,6 +47,7 @@ export const DEFAULT_AI_SETTINGS: AISettings = {
   autoExtractIntervalMin: 0,
   speakerDefaultRole: '審查委員',
   organizationName: '專案顧問團隊',
+  liveAI: false,
 }
 
 const SETTINGS_STORAGE_KEY = 'meetbrief_ai_settings_v1'

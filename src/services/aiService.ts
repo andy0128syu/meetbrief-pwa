@@ -414,6 +414,117 @@ async function transcribeInPasses(
   return { entries, incomplete: true }
 }
 
+/** Google lists audio/m4a, not audio/mp4, among the supported audio types. */
+function geminiAudioMimeType(mimeType: string): string {
+  return mimeType === 'audio/mp4' ? 'audio/m4a' : mimeType
+}
+
+export interface SpeakerMark {
+  sec: number
+  name: string
+  role: SpeakerRole
+}
+
+/** Transcribes ~45 s of the running meeting from the audio itself, plus any new questions in it. */
+export async function transcribeLiveWindow(params: {
+  audio: Blob
+  startSec: number
+  endSec: number
+  meeting: Meeting
+  settings: AISettings
+  glossary: GlossaryTerm[]
+  speakerMarks: SpeakerMark[]
+}): Promise<{ entries: TranscriptEntry[]; questions: CommitteeQuestion[] }> {
+  const { audio, startSec, endSec, meeting, settings, glossary, speakerMarks } = params
+  const apiKey = settings.geminiApiKey.trim()
+  if (!apiKey) throw new Error('尚未設定 Gemini API Key')
+  const wantQuestions = meeting.roleMode !== 'reviewer'
+
+  const before = meeting.transcript
+    .filter((t) => t.timestampSec < startSec && (t.isRefined || t.source === 'manual'))
+    .slice(-10)
+    .map((t) => `${t.speaker}(${t.role}): ${t.text}`)
+    .join('\n')
+  const notes = meeting.transcript
+    .filter((t) => t.source === 'manual' && t.timestampSec >= startSec && t.timestampSec <= endSec)
+    .map((t) => `[${Math.round(t.timestampSec - startSec)}] ${t.text}`)
+    .join('\n')
+  const marks = speakerMarks
+    .map((m) => `[${Math.max(0, Math.round(m.sec - startSec))}] ${m.name}（${m.role}）`)
+    .join('\n')
+  const known = meeting.questions.map((q) => `- ${q.questionText}`).join('\n')
+
+  const questionRule = wantQuestions
+    ? `2. 若這段錄音出現新的委員／長官提問、要求或審查意見，逐條放入 newQuestions，並立即寫出可現場朗讀的 spokenReplyDraft。一般討論、閒聊與重複內容不要列入，沒有就回傳空陣列。沒有依據的數據不要自行編造，改寫為「會後確認後補充」。
+【已追蹤的提問（請勿重複）】
+${known || '（尚無）'}${buildReferencePrompt(meeting.referenceDocs)}`
+    : ''
+  const questionFormat = wantQuestions
+    ? `,
+  "newQuestions": [
+    { "timestampSec": 0, "speaker": "發言人", "category": "數據核對|法規更新|章節缺漏|評分修正|經費期程|政策方向|現場協調|一般意見", "pageRef": "", "regulationRef": "", "questionText": "具體意見或提問", "teamHint": "", "spokenReplyDraft": "2-4 句口頭回覆", "formalResponse": "以『遵照辦理。』或『敬悉。』開頭" }
+  ]`
+    : ''
+
+  const prompt = `你是台灣公部門與工程顧問會議的即時聽打員。附檔是進行中會議「${meeting.title}」的一小段錄音，收音可能較遠或較小聲。
+1. 只根據聲音逐字轉譯為繁體中文（台灣用語），加上標點，依發言人換段。聽不清楚的地方寫「（聽不清楚）」，不可猜測或補寫；沒有人說話就回傳空陣列。
+${questionRule}
+timestampSec 以這段錄音的開頭為 0 計算。
+${buildParticipantsPrompt(meeting.participants, meeting.expectedParticipantCount)}${buildGlossaryPrompt(glossary)}
+【操作者點選的發言人（秒數，僅供參考，可能延遲）】
+${marks || '（無）'}
+【操作者同時輸入的筆記】
+${notes || '（無）'}
+【前文（僅供銜接，請勿重複輸出）】
+${before || '（無）'}
+
+請嚴格回傳 JSON：
+{
+  "transcript": [
+    { "timestampSec": 0, "speaker": "發言人", "role": "審查委員|主席／長官|業務單位|我方團隊|團隊旁白|未指定", "text": "逐字內容" }
+  ]${questionFormat}
+}`
+
+  const res = await postGeminiGenerateContent(
+    apiKey,
+    settings.geminiModel || DEFAULT_GEMINI_MODEL,
+    {
+      contents: [
+        {
+          role: 'user',
+          parts: [{ inlineData: { mimeType: 'audio/wav', data: await blobToBase64(audio) } }, { text: prompt }],
+        },
+      ],
+      generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+    },
+    'Gemini 即時轉譯失敗'
+  )
+  const data = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+  }
+  const raw = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+  const { value } = parseModelJson<{
+    transcript?: RawTranscriptEntry[]
+    newQuestions?: AudioAnalysisPayload['questions']
+  }>(raw)
+
+  const clamp = (sec: unknown) => Math.min(Math.max(0, Number(sec) || 0), endSec - startSec)
+  const lines = (value.transcript || [])
+    .filter((t) => t?.text?.trim())
+    .map((t) => ({ ...t, timestampSec: clamp(t.timestampSec) }))
+  const { questions } = mapAnalysisToRecords(
+    {
+      questions: wantQuestions
+        ? (value.newQuestions || [])
+            .filter((q) => q?.questionText?.trim())
+            .map((q) => ({ ...q, timestampSec: startSec + clamp(q.timestampSec) }))
+        : [],
+    },
+    glossary
+  )
+  return { entries: toTranscriptEntries(lines, startSec, glossary, true), questions }
+}
+
 function toTranscriptEntries(
   raw: RawTranscriptEntry[],
   offsetSec: number,
@@ -441,6 +552,7 @@ export async function transcribeAndAnalyzeAudioFile(params: {
   meetingTitle: string
   participants?: Participant[]
   expectedParticipantCount?: number
+  existingQuestions?: CommitteeQuestion[]
   onProgress?: AudioProgressCallback
   /** Called as soon as the transcript exists, so it survives a failure in the later analysis. */
   onTranscript: (entries: TranscriptEntry[]) => void
@@ -450,7 +562,7 @@ export async function transcribeAndAnalyzeAudioFile(params: {
   warnings: string[]
 }> {
   const { file, fileName, offsetSec = 0, settings, glossary, referenceDocs, meetingTitle, onProgress } = params
-  const mimeType = resolveAudioMimeType(file, fileName)
+  const mimeType = geminiAudioMimeType(resolveAudioMimeType(file, fileName))
   const context = `${buildParticipantsPrompt(params.participants, params.expectedParticipantCount)}${buildGlossaryPrompt(glossary)}`
   const warnings: string[] = []
 
@@ -610,6 +722,8 @@ ${context}
 特別注意：
 1. 委員常連續條列第 1、2、3... 點並提到具體頁碼（如計畫書第 9 頁、目錄第三大項）、評估表分數、或法規民國年份（如 114 年版、113 年 1 月版），請逐條拆解為獨立的 questions 項目，絕對不要合併或遺漏。
 2. 如果附近有「團隊旁白」線索（例如「這版已更新」「前陣子改過了」），請填入對應問題的 teamHint，並在 spokenReplyDraft 結合參考資料與旁白線索，寫出禮貌、精準、可直接於現場朗讀的口頭回覆。
+3. 下列提問已在追蹤清單中，請勿重複列入 questions：
+${(params.existingQuestions || []).map((q) => `- ${q.questionText}`).join('\n') || '（尚無）'}
 ${context}${buildReferencePrompt(referenceDocs)}
 請嚴格回傳以下 JSON 格式（不要包含任何多餘說明文字）：
 {

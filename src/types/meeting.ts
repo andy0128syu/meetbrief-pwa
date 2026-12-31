@@ -161,7 +161,21 @@ export interface AudioSegmentRecord {
   durationSec: number
   offsetSec: number
   createdAt: number
-  source: 'live-chunk' | 'imported-file'
+  /** 'live-chunk' = one-minute files written by versions before continuous recording. */
+  source: 'live-recording' | 'live-chunk' | 'imported-file'
+  blob: Blob
+}
+
+/** Crash-safety copy of a recording in progress; removed once the full file is stored. */
+export interface RecordingChunk {
+  key?: number
+  recordingId: string
+  meetingId: string
+  seq: number
+  offsetSec: number
+  elapsedSec: number
+  mimeType: string
+  createdAt: number
   blob: Blob
 }
 
@@ -188,6 +202,8 @@ export interface AISettings {
   autoExtractIntervalMin: number
   speakerDefaultRole: SpeakerRole
   organizationName: string
+  /** Send meeting audio to the AI while recording. Off until the user turns it on. */
+  liveAI: boolean
 }
 
 export type ActiveTab = 'live' | 'import' | 'minutes' | 'settings'

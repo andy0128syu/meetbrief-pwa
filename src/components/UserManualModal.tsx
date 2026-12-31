@@ -159,7 +159,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
           <div className="manual-body">
             <h3>1. 雙軌即時錄音與防斷線保護</h3>
             <ol>
-              <li>點擊紅色 <strong>「開始即時錄音」</strong> 並允許麥克風權限：同步啟動免費 <code>zh-TW</code> 即時字幕（自動套用 43 筆專業詞庫糾錯）、<strong>每 60 秒自動分段存本機 IndexedDB</strong>，以及手機防休眠鎖定。</li>
+              <li>點擊紅色 <strong>「開始即時錄音」</strong> 並允許麥克風權限：同步啟動免費 <code>zh-TW</code> 即時字幕（自動套用 43 筆專業詞庫糾錯）、<strong>整場錄成一個檔案（每 5 秒備份）</strong>，以及手機防休眠鎖定。</li>
               <li>會議休息可按 <strong>「暫停／繼續」</strong>，結束務必按 <strong>「結束並存檔」</strong>。</li>
               <li>若同事低聲提醒重要線索（如「第 9 頁數據已重抓」），在左欄底部速記框輸入後點 <strong>「旁白」</strong>，系統會以暖琥珀色獨立標示並納入 AI 回覆素材。</li>
               <li>看到關鍵發言可點該段右上角 <strong>「轉為提問」</strong>，或點垃圾桶移除雜訊段落。</li>
@@ -238,7 +238,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
             <ul>
               <li>點擊清單中的 <strong>「AI 轉譯＆抽取委員意見」</strong>：大於 12MB 的長音檔自動走 Gemini Files API 安全解碼（完成後自動刪除雲端暫存）；1 小時音檔約需 1～2 分鐘，請保持分頁開啟。</li>
               <li>轉譯完成後會自動產出完整逐字稿、委員審查意見、回覆小抄與待辦事項；回到「會議現場」點任一<strong>時間碼（如 05:33）</strong>，播放器即自動跳轉該秒數重聽原音！</li>
-              <li>現場每分鐘自動備份的分段錄音也會集中保存在此清單，可隨時點 <strong>「下載原檔」</strong> 備份至電腦。</li>
+              <li>現場錄音結束後，整場會議會以單一檔案保存在此清單；舊版的每分鐘分段可一鍵合併下載，可隨時點 <strong>「下載原檔」</strong> 備份至電腦。</li>
             </ul>
           </div>
         )}
@@ -261,7 +261,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
               <li><strong>金鑰是 <code>AQ.</code> 開頭正常嗎？</strong> 正常！此為 2026 新版 Gemini Auth Key，直接複製貼上即可；若剛建好遇 401 請等 1 分鐘再試。</li>
               <li><strong>遇到 404 模型錯誤？</strong> 本程式已預設使用 <code>gemini-3.5-flash-lite</code> 並內建 404 自動備援，也可至「設定與詞庫」點「偵測可用模型」。</li>
               <li><strong>遇到 429 錯誤？</strong> 超過免費版每分鐘上限，等待 30～60 秒再試即可（絕不收費）。</li>
-              <li><strong>無免費即時字幕或未見新版功能？</strong> 無免費字幕時系統仍持續每分鐘分段錄音，錄完用 AI 轉譯即可；PWA 更新請關閉重開或重整 1～2 次。</li>
+              <li><strong>無免費即時字幕或未見新版功能？</strong> 無免費字幕時系統仍持續完整錄音，錄完用 AI 轉譯即可；PWA 更新請關閉重開或重整 1～2 次。</li>
             </ul>
           </div>
         )}

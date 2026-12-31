@@ -119,10 +119,11 @@ export function probeAudioDuration(blob: Blob): Promise<number> {
 
 export function getBestRecorderMimeType(): string {
   if (typeof MediaRecorder === 'undefined') return ''
+  // MP4 first: a downloaded .m4a opens on iPhone, iPad, Windows and Android alike
   const candidates = [
+    'audio/mp4;codecs=mp4a.40.2',
     'audio/webm;codecs=opus',
     'audio/webm',
-    'audio/mp4;codecs=mp4a.40.2',
     'audio/mp4',
     'audio/ogg;codecs=opus',
   ]
