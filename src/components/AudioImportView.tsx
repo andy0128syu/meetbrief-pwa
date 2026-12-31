@@ -10,7 +10,7 @@ import {
 } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { DEFAULT_PARTICIPANTS, db } from '../db/database'
-import { replaceRecordedTranscript } from '../utils/liveMerge'
+import { linesOfRecording, nextImportOffset, replaceRecordedTranscript } from '../utils/liveMerge'
 import type {
   AISettings,
   AudioSegmentRecord,
@@ -19,7 +19,7 @@ import type {
 } from '../types/meeting'
 import { downloadRecording } from '../services/exportService'
 import { mergeSegments } from '../services/recordingStore'
-import { hasConfiguredAIKey, transcribeAndAnalyzeAudioFile } from '../services/aiService'
+import { hasConfiguredAIKey, hasUnfinishedPieces, transcribeAndAnalyzeAudioFile } from '../services/aiService'
 import {
   SUPPORTED_AUDIO_ACCEPT,
   formatFileSize,
@@ -29,7 +29,23 @@ import {
   resolveAudioMimeType,
 } from '../utils/format'
 
+export interface ImportJob {
+  meetingId: string
+  segmentId: string
+  stage: string
+  percent: number
+}
+
+export interface ImportNote {
+  error?: string
+  suggestMerge?: boolean
+}
+
 interface AudioImportViewProps {
+  job: ImportJob | null
+  onJobChange: (job: ImportJob | null) => void
+  note: ImportNote | undefined
+  onNoteChange: (meetingId: string, note: ImportNote) => void
   meeting: Meeting
   audioSegments: AudioSegmentRecord[]
   settings: AISettings
@@ -46,6 +62,10 @@ interface AudioImportViewProps {
 const FORMAT_LIST = ['.m4a', '.mp3', '.wav', '.ogg', '.webm', '.aac', '.flac', '.opus', '.mp4', '.mov', '.3gp', '.amr']
 
 export function AudioImportView({
+  job,
+  onJobChange,
+  note,
+  onNoteChange,
   meeting,
   audioSegments,
   settings,
@@ -61,11 +81,8 @@ export function AudioImportView({
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [isDragging, setIsDragging] = useState(false)
   const [importMode, setImportMode] = useState<'current' | 'separate'>('current')
-  const [processingId, setProcessingId] = useState<string | null>(null)
-  const [progressStage, setProgressStage] = useState('')
-  const [progressPercent, setProgressPercent] = useState(0)
-  const [lastError, setLastError] = useState<string | null>(null)
-  const [suggestMerge, setSuggestMerge] = useState(false)
+  const [confirmId, setConfirmId] = useState<string | null>(null)
+  const [deleteId, setDeleteId] = useState<string | null>(null)
   const [mergedCount, setMergedCount] = useState<number | null>(null)
 
   const participants =
@@ -78,6 +95,7 @@ export function AudioImportView({
     const fileArr = Array.from(files)
     if (!fileArr.length) return
 
+    let offsetSec = nextImportOffset(audioSegments)
     for (const file of fileArr) {
       const durationSec = await probeAudioDuration(file)
       const mimeType = resolveAudioMimeType(file, file.name)
@@ -88,7 +106,7 @@ export function AudioImportView({
         mimeType,
         sizeBytes: file.size,
         durationSec,
-        offsetSec: 0,
+        offsetSec: importMode === 'separate' ? 0 : offsetSec,
         createdAt: Date.now(),
         source: 'imported-file',
         blob: file,
@@ -100,13 +118,13 @@ export function AudioImportView({
       } else {
         await db.audioSegments.put(seg)
         onSegmentAdded(seg)
-        if (durationSec > meeting.durationSec) {
-          onUpdateMeeting((prev) => ({
-            ...prev,
-            durationSec: Math.max(prev.durationSec, durationSec),
-            updatedAt: Date.now(),
-          }))
-        }
+        offsetSec += durationSec
+        const endSec = offsetSec
+        onUpdateMeeting((prev) => ({
+          ...prev,
+          durationSec: Math.max(prev.durationSec, endSec),
+          updatedAt: Date.now(),
+        }))
       }
     }
 
@@ -117,6 +135,41 @@ export function AudioImportView({
     )
   }
 
+  const importFiles = (files: FileList | File[]) => {
+    handleFilesSelected(files).catch(() =>
+      onNoteChange(meeting.id, { error: '音檔沒有存入這台裝置（可能是空間不足）。請刪除不需要的錄音後再匯入一次。' })
+    )
+  }
+
+  const isOnlyRecording = audioSegments.length === 1
+  const linesOf = (seg: AudioSegmentRecord) =>
+    linesOfRecording(
+      meeting.transcript,
+      seg,
+      [{ startSec: seg.offsetSec, endSec: seg.offsetSec + seg.durationSec + 1 }],
+      isOnlyRecording
+    )
+
+  /** Asks first when a new transcription would replace finished or corrected lines. */
+  const handleRequestTranscription = (seg: AudioSegmentRecord) => {
+    const lines = linesOf(seg)
+    const isRepeat = lines.some((t) => t.segmentId === seg.id || seg.source === 'imported-file')
+    if (!hasUnfinishedPieces(seg.blob) && (isRepeat || lines.some((t) => t.isEdited))) setConfirmId(seg.id)
+    else void handleTranscribeSegment(seg)
+  }
+
+  const handleMoveSegment = async (seg: AudioSegmentRecord, offsetSec: number) => {
+    const moved = { ...seg, offsetSec }
+    try {
+      await db.audioSegments.put(moved)
+    } catch {
+      onNotify('無法儲存起始時間，請確認裝置還有儲存空間')
+      return
+    }
+    onSegmentAdded(moved)
+    onUpdateMeeting((prev) => ({ ...prev, durationSec: Math.max(prev.durationSec, offsetSec + seg.durationSec) }))
+  }
+
   const handleTranscribeSegment = async (seg: AudioSegmentRecord) => {
     if (!hasConfiguredAIKey(settings)) {
       onNotify('請先至「設定與詞庫」填入免費 Gemini API Key 或 OpenAI 相容金鑰，即可直接轉譯音檔！')
@@ -124,13 +177,16 @@ export function AudioImportView({
       return
     }
 
-    setLastError(null)
-    setProcessingId(seg.id)
-    setProgressStage('準備音訊檔案...')
-    setProgressPercent(8)
+    const meetingId = meeting.id
+    setConfirmId(null)
+    onNoteChange(meetingId, {})
+    const progress = (stage: string, percent: number) =>
+      onJobChange({ meetingId, segmentId: seg.id, stage, percent })
+    progress('準備音訊檔案...', 8)
 
     try {
       let transcriptCount = 0
+      let isRepeat = false
       const { questions, summaryPatch, warnings } = await transcribeAndAnalyzeAudioFile({
         file: seg.blob,
         fileName: seg.fileName,
@@ -142,23 +198,20 @@ export function AudioImportView({
         participants,
         expectedParticipantCount: expectedCount,
         existingQuestions: meeting.questions,
-        onProgress: (stage, pct) => {
-          setProgressStage(stage)
-          setProgressPercent(pct)
-        },
+        onProgress: progress,
         onTranscript: (entries, covered) => {
           transcriptCount = entries.length
+          const ranges =
+            seg.source === 'imported-file'
+              ? covered
+              : covered.map((r) => ({ ...r, endSec: Math.min(r.endSec, seg.offsetSec + seg.durationSec + 1) }))
+          isRepeat = linesOfRecording(meeting.transcript, seg, ranges, isOnlyRecording).some(
+            (t) => t.segmentId === seg.id || seg.source === 'imported-file'
+          )
           onUpdateMeeting((prev) => ({
             ...prev,
             durationSec: Math.max(prev.durationSec, seg.offsetSec + seg.durationSec),
-            transcript:
-              seg.source === 'imported-file'
-                ? replaceRecordedTranscript(prev.transcript, [], entries)
-                : replaceRecordedTranscript(
-                    prev.transcript,
-                    covered.map((r) => ({ ...r, endSec: Math.min(r.endSec, seg.offsetSec + seg.durationSec + 1) })),
-                    entries
-                  ),
+            transcript: replaceRecordedTranscript(prev.transcript, seg, ranges, entries, isOnlyRecording),
             updatedAt: Date.now(),
           }))
         },
@@ -170,6 +223,10 @@ export function AudioImportView({
           ...prev.questions,
           ...questions.map((q, idx) => ({ ...q, orderNo: baseOrder + idx + 1 })),
         ]
+        // A second transcription must not add the same summary and decisions again
+        if (isRepeat && (prev.summary.executiveSummary || prev.summary.keyDecisions.length)) {
+          return { ...prev, questions: mergedQuestions, updatedAt: Date.now() }
+        }
         return {
           ...prev,
           questions: mergedQuestions,
@@ -205,21 +262,30 @@ export function AudioImportView({
         }
       })
 
-      setProgressPercent(100)
       onNotify(
-        `轉譯完成！已新增 ${transcriptCount} 段逐字稿與 ${questions.length} 項委員審查意見。`
+        isRepeat
+          ? `重新轉譯完成！已更新 ${transcriptCount} 段逐字稿，新增 ${questions.length} 項委員意見；原有摘要與決議保留不變。`
+          : `轉譯完成！已新增 ${transcriptCount} 段逐字稿與 ${questions.length} 項委員審查意見。`
       )
-      if (warnings.length > 0) setLastError(warnings.join('\n'))
-      setSuggestMerge(seg.durationSec > 5 * 60)
+      onNoteChange(meetingId, {
+        error: warnings.join('\n') || undefined,
+        suggestMerge: seg.durationSec > 5 * 60,
+      })
     } catch (err) {
       const msg = `音檔轉譯失敗：${err instanceof Error ? err.message : '未知錯誤'}`
-      setLastError(msg)
+      onNoteChange(meetingId, { error: msg })
       onNotify(msg)
     } finally {
-      setProcessingId(null)
-      setProgressStage('')
-      setProgressPercent(0)
+      onJobChange(null)
     }
+  }
+
+  /** The other sensible start for an imported file that has not been transcribed yet. */
+  const startAlternative = (seg: AudioSegmentRecord): number | null => {
+    if (seg.source !== 'imported-file' || linesOf(seg).length) return null
+    if (seg.offsetSec > 0) return 0
+    const end = nextImportOffset(audioSegments.filter((s) => s.id !== seg.id && s.createdAt <= seg.createdAt))
+    return end > 0 ? end : null
   }
 
   const oldChunks = audioSegments.filter((seg) => seg.source === 'live-chunk')
@@ -237,13 +303,14 @@ export function AudioImportView({
         onNotify('已下載完整錄音，但瀏覽器空間不足，未能另存在清單中')
       }
     } catch (err) {
-      setLastError(`合併錄音失敗：${err instanceof Error ? err.message : '未知錯誤'}`)
+      onNoteChange(meeting.id, { error: `合併錄音失敗：${err instanceof Error ? err.message : '未知錯誤'}` })
     } finally {
       setMergedCount(null)
     }
   }
 
   const handleDeleteSegment = async (segId: string) => {
+    setDeleteId(null)
     await db.audioSegments.delete(segId)
     onSegmentDeleted(segId)
     onNotify('已移除本地音檔')
@@ -309,7 +376,7 @@ export function AudioImportView({
             multiple
             style={{ display: 'none' }}
             onChange={(e) => {
-              if (e.target.files) void handleFilesSelected(e.target.files)
+              if (e.target.files) importFiles(e.target.files)
               e.target.value = ''
             }}
           />
@@ -325,7 +392,7 @@ export function AudioImportView({
             onDrop={(e) => {
               e.preventDefault()
               setIsDragging(false)
-              if (e.dataTransfer.files) void handleFilesSelected(e.dataTransfer.files)
+              if (e.dataTransfer.files) importFiles(e.dataTransfer.files)
             }}
           >
             <Upload size={32} style={{ color: 'var(--accent)', marginBottom: 8 }} />
@@ -345,29 +412,30 @@ export function AudioImportView({
           </div>
         </section>
 
-        {processingId && (
+        {job && (
           <section className="surface-card">
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, fontSize: 13.5 }}>
               <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <Loader2 size={15} className="spin" />
-                {progressStage}
+                {job.meetingId !== meeting.id && '另一場會議：'}
+                {job.stage}
               </span>
-              <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{progressPercent}%</span>
+              <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{job.percent}%</span>
             </div>
             <div className="progress-track">
-              <div className="progress-fill" style={{ width: `${progressPercent}%` }} />
+              <div className="progress-fill" style={{ width: `${job.percent}%` }} />
             </div>
           </section>
         )}
 
-        {suggestMerge && (
+        {note?.suggestMerge && (
           <div className="notice-banner info" style={{ alignItems: 'center' }}>
             <span style={{ flex: 1 }}>長錄音是分段轉譯的，同一個人可能出現不同名稱。</span>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
               onClick={() => {
-                setSuggestMerge(false)
+                onNoteChange(meeting.id, { ...note, suggestMerge: false })
                 onOpenParticipants('rename')
               }}
             >
@@ -376,14 +444,14 @@ export function AudioImportView({
           </div>
         )}
 
-        {lastError && (
+        {note?.error && (
           <div className="notice-banner error" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
-            <div style={{ wordBreak: 'break-word', flex: 1 }}>{lastError}</div>
+            <div style={{ wordBreak: 'break-word', flex: 1 }}>{note.error}</div>
             <button
               type="button"
               className="btn btn-ghost btn-xs"
               style={{ color: 'var(--danger)' }}
-              onClick={() => setLastError(null)}
+              onClick={() => onNoteChange(meeting.id, { ...note, error: undefined })}
             >
               關閉
             </button>
@@ -436,16 +504,58 @@ export function AudioImportView({
                       <span>格式：{seg.mimeType}</span>
                       <span>大小：{formatFileSize(seg.sizeBytes)}</span>
                       <span>時長：{formatTimecode(seg.durationSec)}</span>
+                      {(seg.offsetSec > 0 || startAlternative(seg) !== null) && (
+                        <span>會議中的起始時間：{formatTimecode(seg.offsetSec)}</span>
+                      )}
+                      {startAlternative(seg) !== null && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          disabled={job !== null}
+                          onClick={() => void handleMoveSegment(seg, startAlternative(seg)!)}
+                        >
+                          {seg.offsetSec > 0 ? '改為從 00:00 開始' : `改為接在前面檔案之後（${formatTimecode(startAlternative(seg)!)}）`}
+                        </button>
+                      )}
                     </div>
+                    {deleteId === seg.id && (
+                      <div className="notice-banner error" role="alert" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                        <span style={{ flex: 1, minWidth: 200 }}>確定刪除這個錄音檔？刪除後無法復原，逐字稿會保留，但不能再播放原音。</span>
+                        <button type="button" className="btn btn-ghost btn-xs" onClick={() => setDeleteId(null)}>取消</button>
+                        <button type="button" className="btn btn-danger btn-xs" onClick={() => void handleDeleteSegment(seg.id)}>
+                          確定刪除
+                        </button>
+                      </div>
+                    )}
+                    {confirmId === seg.id && (
+                      <div className="notice-banner warning" role="alert" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                        <span style={{ flex: 1, minWidth: 200 }}>
+                          重新轉譯會取代這個檔案現有的 {linesOf(seg).length} 段逐字稿
+                          {linesOf(seg).some((t) => t.isEdited)
+                            ? `，其中 ${linesOf(seg).filter((t) => t.isEdited).length} 段是你修改過的`
+                            : ''}
+                          。
+                        </span>
+                        <button type="button" className="btn btn-ghost btn-xs" onClick={() => setConfirmId(null)}>取消</button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-xs"
+                          disabled={job !== null}
+                          onClick={() => void handleTranscribeSegment(seg)}
+                        >
+                          確定重新轉譯
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      onClick={() => handleTranscribeSegment(seg)}
-                      disabled={Boolean(processingId)}
+                      onClick={() => handleRequestTranscription(seg)}
+                      disabled={job !== null}
                     >
-                      {processingId === seg.id ? (
+                      {job?.segmentId === seg.id ? (
                         <Loader2 size={14} className="spin" />
                       ) : (
                         <Sparkles size={14} />
@@ -463,7 +573,8 @@ export function AudioImportView({
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
-                      onClick={() => handleDeleteSegment(seg.id)}
+                      disabled={job?.segmentId === seg.id}
+                      onClick={() => setDeleteId(seg.id)}
                       aria-label="刪除音檔"
                     >
                       <Trash2 size={14} />

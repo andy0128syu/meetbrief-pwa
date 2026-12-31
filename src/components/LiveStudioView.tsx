@@ -1,12 +1,8 @@
 import {
   CheckCircle2,
-  Circle,
-  Copy,
   FileAudio,
   FileSearch,
-  Lightbulb,
   Loader2,
-  MessageSquarePlus,
   Mic,
   Pause,
   Play,
@@ -14,11 +10,9 @@ import {
   RefreshCw,
   Sparkles,
   Square,
-  Trash2,
   Users,
-  Wand2,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_PARTICIPANTS } from '../db/database'
 import type {
   AISettings,
@@ -42,9 +36,10 @@ import {
 } from '../services/aiService'
 import { applyGlossaryCorrections, formatTimecode, generateId } from '../utils/format'
 import { useMeetingAudio } from '../hooks/useMeetingAudio'
-import { EvidenceQuote } from './EvidenceQuote'
 import { MeetingAudioBar } from './MeetingAudioBar'
-import { type LearnTerm, TranscriptText } from './TranscriptText'
+import { type QuestionActions, QuestionCard } from './QuestionCard'
+import { type TranscriptActions, TranscriptRow } from './TranscriptRow'
+import type { LearnTerm } from './TranscriptText'
 import { LevelMeter } from './RecordingBar'
 import { ReviewerInquiryBoard } from './ReviewerInquiryBoard'
 
@@ -139,11 +134,15 @@ export function LiveStudioView({
   const isRecordingElsewhere = recorder.isRecording && !isRecordingHere
   const currentSec = isRecordingHere ? recorder.positionSec : meeting.durationSec || 0
 
+  // Follows new lines only while the end is in view, so reading back is not interrupted
+  const [followEnd, setFollowEnd] = useState(true)
+  const lastScrollTopRef = useRef(0)
   useEffect(() => {
-    if (isRecordingHere) {
-      transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-    }
-  }, [meeting.transcript.length, isRecordingHere])
+    if (isRecordingHere) setFollowEnd(true)
+  }, [isRecordingHere])
+  useEffect(() => {
+    if (isRecordingHere && followEnd) transcriptEndRef.current?.scrollIntoView({ block: 'end' })
+  }, [meeting.transcript.length, isRecordingHere, followEnd])
 
   const pendingCount = useMemo(
     () => meeting.questions.filter((q) => q.status !== 'answered').length,
@@ -484,6 +483,36 @@ export function LiveStudioView({
     if (activeAudioUrl && !audio.jumpTo(sec)) onNotify('這個時間點沒有對應的錄音檔')
   }
 
+  const latest = {
+    promote: handlePromoteToQuestion,
+    jump: jumpAudioTo,
+    getMeeting: () => meeting,
+    update: onUpdateMeeting,
+    learn: onLearnTerm,
+    notify: onNotify,
+    updateQuestion,
+    deleteQuestion,
+    copy: (text: string) => void copyText(text),
+    generateReply: (q: CommitteeQuestion) => void handleGenerateReply(q),
+  }
+  const latestRef = useRef(latest)
+  useLayoutEffect(() => {
+    latestRef.current = latest
+  })
+  // One object for the life of the view, so unchanged rows and cards can skip rendering
+  const [actions] = useState<TranscriptActions & QuestionActions>(() => ({
+    promote: (entry) => latestRef.current.promote(entry),
+    jump: (sec) => latestRef.current.jump(sec),
+    getMeeting: () => latestRef.current.getMeeting(),
+    update: (updater) => latestRef.current.update(updater),
+    learn: (...args) => latestRef.current.learn(...args),
+    notify: (msg) => latestRef.current.notify(msg),
+    updateQuestion: (id, patch) => latestRef.current.updateQuestion(id, patch),
+    deleteQuestion: (id) => latestRef.current.deleteQuestion(id),
+    copy: (text) => latestRef.current.copy(text),
+    generateReply: (q) => latestRef.current.generateReply(q),
+  }))
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
       {/* Live Recorder Bar */}
@@ -723,7 +752,22 @@ export function LiveStudioView({
             </span>
           </div>
 
-          <div className="pane-scroll">
+          {isRecordingHere && !followEnd && (
+            <button type="button" className="btn btn-primary btn-xs follow-latest" onClick={() => setFollowEnd(true)}>
+              回到最新一段
+            </button>
+          )}
+          <div
+            className="pane-scroll"
+            onScroll={(e) => {
+              const el = e.currentTarget
+              const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 160
+              // Only scrolling up means reading back; a taller new line also moves the end away
+              if (nearEnd) setFollowEnd(true)
+              else if (el.scrollTop < lastScrollTopRef.current - 4) setFollowEnd(false)
+              lastScrollTopRef.current = el.scrollTop
+            }}
+          >
             {isRecordingHere && recorder.interimText && (
               <div className="interim-box">
                 <Loader2 size={15} className="spin" style={{ marginTop: 3, flexShrink: 0 }} />
@@ -746,73 +790,13 @@ export function LiveStudioView({
               </div>
             ) : (
               meeting.transcript.map((entry) => (
-                <article
+                <TranscriptRow
                   key={entry.id}
-                  className={`transcript-card ${entry.role === '團隊旁白' ? 'role-whisper' : ''}`}
-                >
-                  <div className="transcript-meta">
-                    <div className="transcript-meta-left">
-                      <button
-                        type="button"
-                        className={`time-chip ${activeAudioUrl ? 'clickable' : ''}`}
-                        onClick={() => jumpAudioTo(entry.timestampSec)}
-                        title={activeAudioUrl ? '點擊跳轉音檔播放此時間點' : '發言時間點'}
-                      >
-                        {formatTimecode(entry.timestampSec)}
-                      </button>
-                      <span
-                        className={`role-tag ${
-                          entry.role === '審查委員' || entry.role === '主席／長官'
-                            ? 'committee'
-                            : entry.role === '團隊旁白'
-                              ? 'whisper'
-                              : entry.role === '我方團隊'
-                                ? 'team'
-                                : ''
-                        }`}
-                      >
-                        {entry.speaker} · {entry.role}
-                      </span>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-xs"
-                        onClick={() => handlePromoteToQuestion(entry)}
-                        title={
-                          isReviewerMode
-                            ? '將此段簡報內容標記為疑點並加入右側委員審查提問清單'
-                            : '將此段發言直接加入右側委員提問追蹤板'
-                        }
-                      >
-                        <MessageSquarePlus size={13} />
-                        {isReviewerMode ? '標記疑點提問' : '轉為提問'}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-xs"
-                        onClick={() =>
-                          onUpdateMeeting((prev) => ({
-                            ...prev,
-                            transcript: prev.transcript.filter((t) => t.id !== entry.id),
-                            updatedAt: Date.now(),
-                          }))
-                        }
-                        aria-label="移除此段逐字稿"
-                        title="移除此段逐字稿"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                  <TranscriptText
-                    entry={entry}
-                    meeting={meeting}
-                    onUpdateMeeting={onUpdateMeeting}
-                    onLearnTerm={onLearnTerm}
-                    onNotify={onNotify}
-                  />
-                </article>
+                  entry={entry}
+                  isReviewerMode={isReviewerMode}
+                  playable={Boolean(activeAudioUrl)}
+                  actions={actions}
+                />
               ))
             )}
             <div ref={transcriptEndRef} />
@@ -933,116 +917,16 @@ export function LiveStudioView({
                     </p>
                   </div>
                 ) : (
-                  visibleQuestions.map((q) => {
-                    const isAnswered = q.status === 'answered'
-                    return (
-                      <article
-                        key={q.id}
-                        className={`question-card ${isAnswered ? 'answered' : ''}`}
-                      >
-                        <div className="question-top">
-                          <div className="question-badges">
-                            <span className="order-num">#{q.orderNo}</span>
-                            <span className="cat-badge">{q.category}</span>
-                            <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                              {q.speaker}
-                            </span>
-                            <button
-                              type="button"
-                              className={`time-chip ${activeAudioUrl ? 'clickable' : ''}`}
-                              onClick={() => jumpAudioTo(q.timestampSec)}
-                            >
-                              {formatTimecode(q.timestampSec)}
-                            </button>
-                            {q.pageRef && <span className="ref-badge">{q.pageRef}</span>}
-                            {q.regulationRef && <span className="ref-badge">{q.regulationRef}</span>}
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <button
-                              type="button"
-                              className={`status-toggle ${isAnswered ? 'answered' : 'pending'}`}
-                              onClick={() =>
-                                updateQuestion(q.id, { status: isAnswered ? 'pending' : 'answered' })
-                              }
-                            >
-                              {isAnswered ? <CheckCircle2 size={13} /> : <Circle size={13} />}
-                              {isAnswered ? '已回覆' : '待回覆'}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-xs"
-                              onClick={() => deleteQuestion(q.id)}
-                              aria-label="刪除此提問"
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          </div>
-                        </div>
-
-                        <textarea
-                          className="table-textarea"
-                          style={{ fontWeight: 500, fontSize: 14.5, padding: '2px 4px', minHeight: 46 }}
-                          value={q.questionText}
-                          placeholder="輸入委員或長官的提問／審查意見..."
-                          onChange={(e) => updateQuestion(q.id, { questionText: e.target.value })}
-                        />
-
-                        <EvidenceQuote
-                          transcript={meeting.transcript}
-                          quote={q.sourceQuote}
-                          nearSec={q.timestampSec}
-                          onPlay={jumpAudioTo}
-                        />
-
-                        {q.teamHint && (
-                          <div className="team-hint-box">
-                            <Lightbulb size={15} style={{ flexShrink: 0, marginTop: 2 }} />
-                            <div>
-                              <strong>團隊旁白線索：</strong>
-                              {q.teamHint}
-                            </div>
-                          </div>
-                        )}
-
-                        <div className="reply-draft-box">
-                          <div className="reply-draft-label">
-                            <span>現場口頭回覆小抄（可直接起立朗讀）</span>
-                            <div style={{ display: 'flex', gap: 6 }}>
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-xs"
-                                onClick={() => copyText(q.spokenReplyDraft)}
-                                disabled={!q.spokenReplyDraft}
-                              >
-                                <Copy size={12} />
-                                複製
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-xs"
-                                onClick={() => handleGenerateReply(q)}
-                                disabled={generatingReplyId === q.id}
-                              >
-                                {generatingReplyId === q.id ? (
-                                  <Loader2 size={12} className="spin" />
-                                ) : (
-                                  <Wand2 size={12} />
-                                )}
-                                {q.spokenReplyDraft ? '重新生成' : '生成回覆要點'}
-                              </button>
-                            </div>
-                          </div>
-                          <textarea
-                            className="reply-draft-textarea"
-                            value={q.spokenReplyDraft}
-                            placeholder="點擊右上角「生成回覆要點」，系統將依據簡報參考資料與團隊旁白線索產生得體的口頭回應..."
-                            onChange={(e) => updateQuestion(q.id, { spokenReplyDraft: e.target.value })}
-                          />
-                        </div>
-                      </article>
-                    )
-                  })
+                  visibleQuestions.map((q) => (
+                    <QuestionCard
+                      key={q.id}
+                      question={q}
+                      transcript={meeting.transcript}
+                      playable={Boolean(activeAudioUrl)}
+                      isGenerating={generatingReplyId === q.id}
+                      actions={actions}
+                    />
+                  ))
                 )}
               </div>
             </>

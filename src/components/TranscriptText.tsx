@@ -7,14 +7,14 @@ export type LearnTerm = (wrong: string, right: string, automatic: boolean) => vo
 
 interface TranscriptTextProps {
   entry: TranscriptEntry
-  meeting: Meeting
+  getMeeting: () => Meeting
   onUpdateMeeting: (updater: (prev: Meeting) => Meeting) => void
   onLearnTerm: LearnTerm
   onNotify: (msg: string) => void
 }
 
 /** Transcript line that can be corrected in place; a corrected term can be remembered for next time. */
-export function TranscriptText({ entry, meeting, onUpdateMeeting, onLearnTerm, onNotify }: TranscriptTextProps) {
+export function TranscriptText({ entry, getMeeting, onUpdateMeeting, onLearnTerm, onNotify }: TranscriptTextProps) {
   const [draft, setDraft] = useState<string | null>(null)
   const [fix, setFix] = useState<{ wrong: string; right: string } | null>(null)
 
@@ -25,7 +25,7 @@ export function TranscriptText({ entry, meeting, onUpdateMeeting, onLearnTerm, o
     setFix(suggestCorrection(entry.text, text))
     onUpdateMeeting((prev) => ({
       ...prev,
-      transcript: prev.transcript.map((t) => (t.id === entry.id ? { ...t, text, isRefined: true } : t)),
+      transcript: prev.transcript.map((t) => (t.id === entry.id ? { ...t, text, isRefined: true, isEdited: true } : t)),
       updatedAt: Date.now(),
     }))
   }
@@ -62,7 +62,7 @@ export function TranscriptText({ entry, meeting, onUpdateMeeting, onLearnTerm, o
     )
   }
 
-  const others = fix ? countOccurrences(meeting, fix.wrong.trim()) : 0
+  const others = fix ? countOccurrences(getMeeting(), fix.wrong.trim()) : 0
   return (
     <div>
       <p className="transcript-text">

@@ -85,7 +85,7 @@ export function CheckListPanel({ meeting, onPlay, onUpdateMeeting, onLearnTerm, 
               {entry ? (
                 <TranscriptText
                   entry={entry}
-                  meeting={meeting}
+                  getMeeting={() => meeting}
                   onUpdateMeeting={onUpdateMeeting}
                   onLearnTerm={onLearnTerm}
                   onNotify={onNotify}

@@ -14,7 +14,8 @@ import {
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AudioImportView } from './components/AudioImportView'
+import { AudioImportView, type ImportJob, type ImportNote } from './components/AudioImportView'
+import { FullPageNotice } from './components/FullPageNotice'
 import { InstallModal } from './components/InstallModal'
 import { LiveStudioView } from './components/LiveStudioView'
 import { MinutesExportView } from './components/MinutesExportView'
@@ -31,6 +32,7 @@ import {
   saveAISettings,
 } from './db/database'
 import { useLiveRecorder } from './hooks/useLiveRecorder'
+import { useSingleWindow } from './hooks/useSingleWindow'
 import { usePWAInstall } from './hooks/usePWAInstall'
 import { type SpeakerMark, hasConfiguredAIKey, transcribeLiveWindow } from './services/aiService'
 import { type LiveJob, type LiveStatus, LiveTranscriber } from './services/liveTranscriber'
@@ -110,6 +112,19 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState<string | null>(null)
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
 
+  const [bootError, setBootError] = useState('')
+  const [saveFailed, setSaveFailed] = useState(false)
+  const unsavedIdsRef = useRef(new Set<string>())
+  // Kept here because a transcription goes on after its tab is left
+  const [importJob, setImportJob] = useState<ImportJob | null>(null)
+  const [importNotes, setImportNotes] = useState<Record<string, ImportNote>>({})
+  const handleImportNote = useCallback(
+    (meetingId: string, note: ImportNote) => setImportNotes((prev) => ({ ...prev, [meetingId]: note })),
+    []
+  )
+  const appWindow = useSingleWindow()
+  const isActiveWindow = appWindow.state === 'active'
+
   const [speakers, setSpeakers] = useState<Record<string, ActiveSpeaker>>({})
 
   const pwa = usePWAInstall()
@@ -126,6 +141,7 @@ export default function App() {
 
   // Initial IndexedDB hydration
   useEffect(() => {
+    if (!isActiveWindow) return
     let mounted = true
     const boot = async () => {
       await initializeDatabaseIfEmpty()
@@ -141,11 +157,13 @@ export default function App() {
       setReady(true)
       if (recovered > 0) showToast(`已復原 ${recovered} 筆上次未正常結束的錄音，請到「匯入音檔」查看`)
     }
-    void boot()
+    boot().catch((err) => {
+      if (mounted) setBootError(err instanceof Error ? err.message : String(err))
+    })
     return () => {
       mounted = false
     }
-  }, [showToast])
+  }, [showToast, isActiveWindow])
 
   // Load audio segments and PDF reference files for active meeting
   useEffect(() => {
@@ -194,7 +212,16 @@ export default function App() {
       prevList.map((m) => {
         if (m.id !== id) return m
         const updated = updater(m)
-        void db.meetings.put(updated)
+        db.meetings.put(updated).then(
+          () => {
+            unsavedIdsRef.current.delete(id)
+            setSaveFailed(unsavedIdsRef.current.size > 0)
+          },
+          () => {
+            unsavedIdsRef.current.add(id)
+            setSaveFailed(true)
+          }
+        )
         return updated
       })
     )
@@ -215,7 +242,9 @@ export default function App() {
   // Recordings and imports can finish after the user has moved on to another meeting
   const handleSegmentAdded = useCallback((seg: AudioSegmentRecord) => {
     if (seg.meetingId !== activeIdRef.current) return
-    setAudioSegments((prev) => [...prev.filter((item) => item.id !== seg.id), seg])
+    setAudioSegments((prev) =>
+      [...prev.filter((item) => item.id !== seg.id), seg].sort((a, b) => a.createdAt - b.createdAt)
+    )
   }, [])
 
   const getSpeaker = (meeting: Meeting | null | undefined): ActiveSpeaker => {
@@ -486,6 +515,31 @@ export default function App() {
   const aiReady = hasConfiguredAIKey(settings)
   const hasDemoMeetings = useMemo(() => meetings.some((m) => m.isDemo), [meetings])
 
+  const isBusy = recorder.isRecording || recorder.unsavedSegments.length > 0 || importJob !== null
+  if (appWindow.state === 'blocked' && !(ready && isBusy)) {
+    return (
+      <FullPageNotice title="MeetBrief 已在另一個視窗開啟">
+        <p>
+          同時在兩個視窗編輯會互相覆蓋內容。請回到原本的視窗使用；關閉它之後，這裡就會自動開啟。
+        </p>
+        <p>如果另一個視窗正在錄音，請勿在這裡繼續。</p>
+        <button type="button" className="btn btn-secondary" onClick={appWindow.takeOver}>改在這個視窗使用</button>
+      </FullPageNotice>
+    )
+  }
+
+  if (bootError) {
+    return (
+      <FullPageNotice title="無法開啟本機資料庫">
+        <p>
+          請先重新載入。若仍無法開啟，請確認裝置還有儲存空間，且不是使用無痕模式。請勿清除瀏覽器資料，會議與錄音都存在裡面。
+        </p>
+        <p className="full-page-notice-detail">{bootError}</p>
+        <button type="button" className="btn btn-primary" onClick={() => location.reload()}>重新載入</button>
+      </FullPageNotice>
+    )
+  }
+
   if (!ready || !activeMeeting) {
     return (
       <div style={{ display: 'flex', height: '100dvh', alignItems: 'center', justifyContent: 'center', color: 'var(--ink-muted)' }}>
@@ -740,7 +794,7 @@ export default function App() {
               onClick={() => setActiveTab('import')}
             >
               <FileAudio size={15} />
-              匯入音檔
+              {importJob ? `轉譯中 ${importJob.percent}%` : '匯入音檔'}
             </button>
             <button
               id="tab-minutes"
@@ -812,6 +866,36 @@ export default function App() {
           </div>
         )}
 
+        {saveFailed && (
+          <div className="notice-banner error" role="alert" style={{ alignItems: 'center' }}>
+            <span style={{ flex: 1 }}>
+              剛才的修改沒有存入這台裝置（可能是空間不足），關閉網頁後會遺失。請刪除不需要的錄音，再按「重新儲存」。
+            </span>
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              onClick={() =>
+                db.meetings.bulkPut(meetings).then(
+                  () => {
+                    unsavedIdsRef.current.clear()
+                    setSaveFailed(false)
+                    showToast('已重新儲存')
+                  },
+                  () => showToast('仍無法儲存，請先清出空間')
+                )
+              }
+            >
+              重新儲存
+            </button>
+          </div>
+        )}
+
+        {appWindow.state === 'blocked' && (
+          <div className="notice-banner warning" role="alert">
+            MeetBrief 已改在另一個視窗使用。請先在這裡完成錄音或轉譯，另一個視窗暫時不要編輯同一場會議。
+          </div>
+        )}
+
         {recorder.errorMessage && activeTab !== 'live' && (
           <div className="notice-banner error" role="alert">{recorder.errorMessage}</div>
         )}
@@ -850,6 +934,10 @@ export default function App() {
               onUpdateMeeting={handleUpdateActiveMeeting}
               onCreateMeetingWithAudio={handleCreateMeetingWithAudio}
               onSegmentAdded={handleSegmentAdded}
+              job={importJob}
+              onJobChange={setImportJob}
+              note={importNotes[activeMeeting.id]}
+              onNoteChange={handleImportNote}
               onSegmentDeleted={(id) =>
                 setAudioSegments((prev) => prev.filter((item) => item.id !== id))
               }
@@ -913,7 +1001,7 @@ export default function App() {
             onClick={() => setActiveTab('import')}
           >
             <FileAudio size={19} />
-            <span>匯入音檔</span>
+            <span>{importJob ? `轉譯 ${importJob.percent}%` : '匯入音檔'}</span>
           </button>
           <button
             type="button"

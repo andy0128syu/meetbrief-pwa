@@ -670,6 +670,22 @@ button {
   transition: border-color 0.15s ease;
 }
 
+/* Cards out of view are not laid out; long meetings have over a thousand */
+.transcript-card,
+.question-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 130px;
+}
+
+.question-card {
+  contain-intrinsic-size: auto 300px;
+}
+
+/* The end is followed while recording, which needs its real height */
+.transcript-card:nth-last-child(-n + 16) {
+  content-visibility: visible;
+}
+
 .transcript-card:hover {
   border-color: var(--border-strong);
 }
@@ -1679,4 +1695,37 @@ button {
   .topbar-right {
     display: none;
   }
+}
+
+.follow-latest {
+  align-self: center;
+  margin: 6px 0;
+}
+
+.full-page-notice {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  text-align: center;
+  color: var(--ink-secondary);
+}
+
+.full-page-notice h1 {
+  font-size: 20px;
+  color: var(--ink-primary);
+}
+
+.full-page-notice p {
+  max-width: 480px;
+  line-height: 1.7;
+}
+
+.full-page-notice-detail {
+  font-size: 12px;
+  color: var(--ink-muted);
+  word-break: break-word;
 }

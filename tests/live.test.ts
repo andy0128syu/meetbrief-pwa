@@ -3,8 +3,8 @@ import { DEFAULT_AI_SETTINGS, createDemoMeetings } from '../src/db/database'
 import { transcribeLiveWindow } from '../src/services/aiService'
 import { AIServiceError } from '../src/services/geminiClient'
 import { type LiveJob, type LiveStatus, LiveTranscriber } from '../src/services/liveTranscriber'
-import type { TranscriptEntry } from '../src/types/meeting'
-import { applyLiveTranscript, replaceRecordedTranscript } from '../src/utils/liveMerge'
+import type { AudioSegmentRecord, TranscriptEntry } from '../src/types/meeting'
+import { applyLiveTranscript, linesOfRecording, nextImportOffset, replaceRecordedTranscript } from '../src/utils/liveMerge'
 import { type AudioWindow, PCM_RATE, createAudioWindower, createDownsampler, encodeWav } from '../src/utils/pcm'
 
 const entry = (timestampSec: number, source: TranscriptEntry['source'], text = source): TranscriptEntry => ({
@@ -116,8 +116,30 @@ describe('merging transcripts', () => {
 
   it('full transcription keeps typed notes and anything past where it stopped', () => {
     const before = [entry(10, 'ai-audio', 'old'), entry(20, 'manual'), entry(300, 'web-speech')]
-    const after = replaceRecordedTranscript(before, [{ startSec: 0, endSec: 101 }], [entry(8, 'ai-audio'), entry(100, 'ai-audio')])
+    const after = replaceRecordedTranscript(before, { id: 'r', source: 'live-recording' }, [{ startSec: 0, endSec: 101 }], [entry(8, 'ai-audio'), entry(100, 'ai-audio')])
     expect(after.map((t) => t.timestampSec)).toEqual([8, 20, 100, 300])
+  })
+
+  it('transcribing an imported file again replaces its own lines only', () => {
+    const file = { id: 'a', source: 'imported-file' } as const
+    const all = [{ startSec: 0, endSec: 60 }]
+    const other = { ...entry(12, 'ai-audio'), segmentId: 'b' }
+    const once = replaceRecordedTranscript([entry(5, 'web-speech'), entry(20, 'manual'), other], file, all, [entry(8, 'ai-audio')])
+    const twice = replaceRecordedTranscript(once, file, all, [entry(9, 'ai-audio')])
+    expect(twice.map((t) => [t.timestampSec, t.segmentId])).toEqual([[5, undefined], [9, 'a'], [12, 'b'], [20, undefined]])
+  })
+
+  it('recognises lines of an earlier version when the meeting has one recording', () => {
+    const file = { id: 'a', source: 'imported-file' } as const
+    const all = [{ startSec: 0, endSec: 60 }]
+    expect(linesOfRecording([entry(5, 'ai-audio')], file, all, true)).toHaveLength(1)
+    expect(linesOfRecording([entry(5, 'ai-audio')], file, all, false)).toHaveLength(0)
+  })
+
+  it('puts imported files one after another', () => {
+    const seg = (source: string, offsetSec: number, durationSec: number) => ({ source, offsetSec, durationSec }) as AudioSegmentRecord
+    expect(nextImportOffset([seg('live-recording', 0, 900)])).toBe(0)
+    expect(nextImportOffset([seg('imported-file', 0, 600), seg('imported-file', 600, 300)])).toBe(900)
   })
 })
 

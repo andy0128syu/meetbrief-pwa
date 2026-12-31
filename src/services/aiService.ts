@@ -398,6 +398,11 @@ const REFINE_BATCH_CHARS = 6000
  * model's output limit, the finished entries are kept and the next pass
  * continues from the last timestamp.
  */
+/** True when the next run only fills in the pieces that failed. */
+export function hasUnfinishedPieces(file: Blob): boolean {
+  return finishedPieces.has(file)
+}
+
 async function transcribeInPasses(
   requestPass: (resumeFromSec: number | null) => Promise<string>,
   onPass?: (reachedSec: number) => void

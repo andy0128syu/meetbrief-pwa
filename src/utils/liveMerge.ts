@@ -1,4 +1,4 @@
-import type { CommitteeQuestion, Meeting, TranscriptEntry } from '../types/meeting'
+import type { AudioSegmentRecord, CommitteeQuestion, Meeting, TranscriptEntry } from '../types/meeting'
 
 function mergeByTime(kept: TranscriptEntry[], added: TranscriptEntry[]): TranscriptEntry[] {
   return [...kept, ...added].sort((a, b) => a.timestampSec - b.timestampSec)
@@ -34,16 +34,40 @@ export function applyLiveTranscript(
   }
 }
 
-/** A transcription of the recording replaces the captions in the stretches it covers; typed notes stay. */
+type RecordingRef = Pick<AudioSegmentRecord, 'id' | 'source'>
+
+/** Lines that a new transcription of this recording would replace; typed notes are never among them. */
+export function linesOfRecording(
+  transcript: TranscriptEntry[],
+  segment: RecordingRef,
+  covered: Array<{ startSec: number; endSec: number }>,
+  isOnlyRecording: boolean
+): TranscriptEntry[] {
+  return transcript.filter((t) => {
+    if (t.source === 'manual' || !covered.some((r) => t.timestampSec >= r.startSec && t.timestampSec < r.endSec)) return false
+    if (segment.source !== 'imported-file' || t.segmentId === segment.id) return true
+    // Lines from before recordings were noted down
+    return isOnlyRecording && !t.segmentId && t.source === 'ai-audio'
+  })
+}
+
 export function replaceRecordedTranscript(
   transcript: TranscriptEntry[],
+  segment: RecordingRef,
   covered: Array<{ startSec: number; endSec: number }>,
-  entries: TranscriptEntry[]
+  entries: TranscriptEntry[],
+  isOnlyRecording = false
 ): TranscriptEntry[] {
+  const replaced = new Set(linesOfRecording(transcript, segment, covered, isOnlyRecording))
   return mergeByTime(
-    transcript.filter(
-      (t) => t.source === 'manual' || !covered.some((r) => t.timestampSec >= r.startSec && t.timestampSec < r.endSec)
-    ),
-    entries
+    transcript.filter((t) => !replaced.has(t)),
+    entries.map((t) => ({ ...t, segmentId: segment.id }))
   )
+}
+
+/** Where a newly imported file starts: after the files imported before it. */
+export function nextImportOffset(segments: AudioSegmentRecord[]): number {
+  return segments
+    .filter((s) => s.source === 'imported-file')
+    .reduce((end, s) => Math.max(end, s.offsetSec + s.durationSec), 0)
 }

@@ -28,6 +28,9 @@ export interface TranscriptEntry {
   text: string
   source: 'web-speech' | 'ai-audio' | 'manual'
   isRefined?: boolean
+  /** Corrected by hand. */
+  isEdited?: boolean
+  /** Recording this line was transcribed from. */
   segmentId?: string
 }
 
