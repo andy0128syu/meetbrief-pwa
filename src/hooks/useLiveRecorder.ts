@@ -64,6 +64,8 @@ export interface UseLiveRecorderOptions {
 
 const DURATION_SAVE_INTERVAL_SEC = 15
 const BACKUP_INTERVAL_MS = 5_000
+// Browser captions can stop without any event; restart them after this much silence
+const CAPTION_STALL_MS = 30_000
 // Speech stays clear at this rate; the browser default was about 90 MB per hour
 const AUDIO_BITS_PER_SECOND = 64_000
 
@@ -87,6 +89,8 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
   const streamRef = useRef<MediaStream | null>(null)
   const recorderRef = useRef<MediaRecorder | null>(null)
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
+  const captionEventAtRef = useRef(0)
+  const pendingCaptionRef = useRef('')
   const audioCtxRef = useRef<AudioContext | null>(null)
   const timerRef = useRef<number | null>(null)
   const flushWindowRef = useRef<() => void>(() => {})
@@ -239,6 +243,25 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
     if (!Ctor || !target) return
     let blocked = false
 
+    const commit = (rawText: string) =>
+      optionsRef.current.onTranscriptCommit(target.meetingId, {
+        id: generateId('tr'),
+        timestampSec: target.startOffsetSec + getElapsedSec(),
+        speaker: optionsRef.current.speaker || '審查委員',
+        role: optionsRef.current.role || '審查委員',
+        text: applyGlossaryCorrections(rawText, optionsRef.current.glossary),
+        source: 'web-speech',
+        isRefined: false,
+      })
+    // Text the engine showed but never finalised would otherwise vanish from the screen
+    const commitPending = () => {
+      if (pendingCaptionRef.current) commit(pendingCaptionRef.current)
+      pendingCaptionRef.current = ''
+      setInterimText('')
+    }
+    commitPending()
+    captionEventAtRef.current = performance.now()
+
     try {
       const recognition = new Ctor()
       recognition.continuous = true
@@ -246,46 +269,39 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
       recognition.lang = 'zh-TW'
 
       recognition.onresult = (event) => {
+        captionEventAtRef.current = performance.now()
         let interim = ''
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
           const result = event.results[i]
           const rawText = result[0]?.transcript?.trim() || ''
           if (!rawText) continue
           if (result.isFinal) {
-            const corrected = applyGlossaryCorrections(rawText, optionsRef.current.glossary)
-            const entry: TranscriptEntry = {
-              id: generateId('tr'),
-              timestampSec: target.startOffsetSec + getElapsedSec(),
-              speaker: optionsRef.current.speaker || '審查委員',
-              role: optionsRef.current.role || '審查委員',
-              text: corrected,
-              source: 'web-speech',
-              isRefined: false,
-            }
-            optionsRef.current.onTranscriptCommit(target.meetingId, entry)
+            commit(rawText)
           } else {
             interim += rawText
           }
         }
+        pendingCaptionRef.current = interim
         setInterimText(interim)
       }
 
       recognition.onerror = (ev) => {
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           blocked = true
+          captionEventAtRef.current = Infinity
           setStatusMessage('即時語音字幕權限受限，但背景錄音仍正常運作中。')
         }
       }
 
       recognition.onend = () => {
-        setInterimText('')
+        commitPending()
         if (!blocked && recordingActiveRef.current && !pausedRef.current) {
           setTimeout(() => {
             if (recognitionRef.current === recognition && recordingActiveRef.current && !pausedRef.current) {
               try {
                 recognition.start()
               } catch {
-                // Ignore rapid restart race
+                // The stall check starts a fresh engine
               }
             }
           }, 250)
@@ -362,6 +378,7 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
     }
 
     setAnalyser(null)
+    pendingCaptionRef.current = ''
     setInterimText('')
     setStatusMessage('')
     setRecordingMeetingId(null)
@@ -422,6 +439,10 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
         const source = ctx.createMediaStreamSource(stream)
         source.connect(node)
         audioCtxRef.current = ctx
+        // Calls or other apps can suspend audio processing in the middle of a recording
+        ctx.onstatechange = () => {
+          if (ctx.state !== 'running' && audioCtxRef.current === ctx) ctx.resume().catch(() => {})
+        }
         setAnalyser(node)
         // Only live AI depends on this; the recording itself must go on without it
         startPcmCapture(ctx, source, target).catch(() => {})
@@ -434,6 +455,18 @@ export function useLiveRecorder(options: UseLiveRecorderOptions) {
         if (pausedRef.current) return
         const elapsed = getElapsedSec()
         setElapsedSec(elapsed)
+        if (recognitionRef.current && performance.now() - captionEventAtRef.current > CAPTION_STALL_MS) {
+          const stalled = recognitionRef.current
+          stalled.onresult = null
+          stalled.onerror = null
+          stalled.onend = null
+          try {
+            stalled.stop()
+          } catch {
+            // Already ended
+          }
+          startSpeechRecognition()
+        }
         if (elapsed - lastDurationSaveRef.current >= DURATION_SAVE_INTERVAL_SEC) {
           lastDurationSaveRef.current = elapsed
           optionsRef.current.onDurationChange(target.meetingId, target.startOffsetSec + elapsed)

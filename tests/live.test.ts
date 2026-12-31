@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_AI_SETTINGS, createDemoMeetings } from '../src/db/database'
 import { transcribeLiveWindow } from '../src/services/aiService'
+import { AIServiceError } from '../src/services/geminiClient'
 import { type LiveJob, type LiveStatus, LiveTranscriber } from '../src/services/liveTranscriber'
 import type { TranscriptEntry } from '../src/types/meeting'
 import { applyLiveTranscript, replaceRecordedTranscript } from '../src/utils/liveMerge'
@@ -52,7 +53,7 @@ describe('LiveTranscriber', () => {
     let fail = true
     let status: LiveStatus | undefined
     const live = new LiveTranscriber(async (j) => {
-      if (fail) throw new Error('429')
+      if (fail) throw new AIServiceError('429')
       done.push([j.startSec, j.endSec])
     }, (s) => { status = s })
     live.enqueue(job(0))
@@ -60,19 +61,39 @@ describe('LiveTranscriber', () => {
     expect(status?.error).toContain('429')
     live.enqueue(job(40))
     fail = false
-    await vi.advanceTimersByTimeAsync(10_000)
+    await vi.advanceTimersByTimeAsync(3_000)
     expect(done).toEqual([[0, 80]])
-    expect(status).toEqual({ busy: false, doneSec: 80, error: '' })
+    expect(status).toEqual({ busy: false, doneSec: 80, queuedSec: 0, error: '' })
+  })
+
+  it('an unusable reply does not block later audio and is retried at the end', async () => {
+    const done: number[] = []
+    let recordingEnded = false
+    let status: LiveStatus | undefined
+    const live = new LiveTranscriber(async (j) => {
+      if (j.startSec === 0 && !recordingEnded) throw new Error('bad json')
+      done.push(j.startSec)
+    }, (s) => { status = s })
+    live.enqueue(job(0))
+    await vi.advanceTimersByTimeAsync(0)
+    live.enqueue(job(40))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(done).toEqual([40])
+    recordingEnded = true
+    live.finish()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(done).toEqual([40, 0])
+    expect(status).toEqual({ busy: false, doneSec: 80, queuedSec: 0, error: '' })
   })
 
   it('gives up a few attempts after the recording ended', async () => {
-    const process = vi.fn(async () => { throw new Error('offline') })
+    const process = vi.fn(async () => { throw new AIServiceError('offline') })
     let status: LiveStatus | undefined
     const live = new LiveTranscriber(process, (s) => { status = s })
     live.enqueue(job(0))
     live.finish()
     await vi.advanceTimersByTimeAsync(600_000)
-    expect(process).toHaveBeenCalledTimes(4)
+    expect(process).toHaveBeenCalledTimes(8)
     expect(status?.error).toContain('AI 完整轉譯')
   })
 })
@@ -95,7 +116,7 @@ describe('merging transcripts', () => {
 
   it('full transcription keeps typed notes and anything past where it stopped', () => {
     const before = [entry(10, 'ai-audio', 'old'), entry(20, 'manual'), entry(300, 'web-speech')]
-    const after = replaceRecordedTranscript(before, { startSec: 0, endSec: 600 }, [entry(8, 'ai-audio'), entry(100, 'ai-audio')])
+    const after = replaceRecordedTranscript(before, [{ startSec: 0, endSec: 101 }], [entry(8, 'ai-audio'), entry(100, 'ai-audio')])
     expect(after.map((t) => t.timestampSec)).toEqual([8, 20, 100, 300])
   })
 })

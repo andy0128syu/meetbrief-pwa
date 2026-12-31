@@ -1,6 +1,6 @@
 import type { GlossaryTerm } from '../types/meeting'
 import { formatTimecode } from '../utils/format'
-import { PCM_RATE, createAudioWindower, encodeWav } from '../utils/pcm'
+import { splitAudio } from '../utils/audioSplit'
 
 const OPENAI_TRANSCRIBE_MODEL = 'gpt-transcribe'
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -31,25 +31,9 @@ interface Piece {
  * so the recording is cut at pauses into short pieces whose start times are known.
  */
 async function splitRecording(file: Blob, fileName: string): Promise<Piece[]> {
-  if (typeof OfflineAudioContext !== 'undefined') {
-    try {
-      const audio = await new OfflineAudioContext(1, 1, PCM_RATE).decodeAudioData(await file.arrayBuffer())
-      const channel = audio.getChannelData(0)
-      const pieces: Piece[] = []
-      const windower = createAudioWindower((w) =>
-        pieces.push({ startSec: w.startSec, blob: encodeWav([w.samples]), name: `part-${pieces.length + 1}.wav` })
-      )
-      for (let at = 0; at < channel.length; at += PCM_RATE) {
-        const second = channel.subarray(at, at + PCM_RATE)
-        const samples = Int16Array.from(second, (v) => Math.max(-1, Math.min(1, v)) * 32767)
-        windower.push(samples, (at + second.length) / PCM_RATE)
-      }
-      windower.flush(channel.length / PCM_RATE)
-      if (pieces.length) return pieces
-    } catch {
-      // Not decodable here; the original file may still be accepted as is
-    }
-  }
+  const pieces = await splitAudio(file)
+  if (pieces) return pieces.map((p, i) => ({ startSec: p.startSec, blob: p.blob, name: `part-${i + 1}.wav` }))
+  // Not decodable here; the original file may still be accepted as is
   if (file.size > MAX_UPLOAD_BYTES) {
     throw new Error('此瀏覽器無法分割這個音檔，而 OpenAI 單檔上限為 25 MB。請轉存為較小的 m4a／mp3，或改用 Gemini。')
   }

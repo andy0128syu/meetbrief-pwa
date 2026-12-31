@@ -11,6 +11,9 @@ export function applyLiveTranscript(
   entries: TranscriptEntry[],
   questions: CommitteeQuestion[]
 ): Meeting {
+  // "（聽不清楚）" alone is no reason to throw away what the browser did catch
+  const heard = entries.some((t) => t.text.replace(/（聽不清楚）|[\s，。、…]/g, ''))
+  if (!heard) entries = []
   const kept = entries.length
     ? meeting.transcript.filter(
         (t) =>
@@ -31,17 +34,16 @@ export function applyLiveTranscript(
   }
 }
 
-/** A full transcription of a live recording replaces the captions made during it; typed notes stay. */
+/** A transcription of the recording replaces the captions in the stretches it covers; typed notes stay. */
 export function replaceRecordedTranscript(
   transcript: TranscriptEntry[],
-  range: { startSec: number; endSec: number },
+  covered: Array<{ startSec: number; endSec: number }>,
   entries: TranscriptEntry[]
 ): TranscriptEntry[] {
-  const reached = entries.reduce((max, t) => Math.max(max, t.timestampSec), range.startSec)
-  // Never drop captions beyond the point the new transcript actually reached
-  const end = Math.min(range.endSec, reached)
   return mergeByTime(
-    transcript.filter((t) => t.source === 'manual' || t.timestampSec < range.startSec || t.timestampSec > end),
+    transcript.filter(
+      (t) => t.source === 'manual' || !covered.some((r) => t.timestampSec >= r.startSec && t.timestampSec < r.endSec)
+    ),
     entries
   )
 }

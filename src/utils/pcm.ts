@@ -67,8 +67,8 @@ const WINDOW_SEC = 45
 const CUT_SEARCH_SEC = 15
 const QUIET_FRAME = Math.round(PCM_RATE * 0.3)
 
-/** Cuts a continuous stream into ~30-45 s windows at the quietest spot, so words are not split. */
-export function createAudioWindower(onWindow: (window: AudioWindow) => void) {
+/** Cuts a continuous stream into windows (~30-45 s by default) at the quietest spot, so words are not split. */
+export function createAudioWindower(onWindow: (window: AudioWindow) => void, windowSec = WINDOW_SEC) {
   let parts: Int16Array[] = []
   let length = 0
 
@@ -79,7 +79,7 @@ export function createAudioWindower(onWindow: (window: AudioWindow) => void) {
     push(samples: Int16Array, nowSec: number) {
       parts.push(samples)
       length += samples.length
-      if (length < WINDOW_SEC * PCM_RATE) return
+      if (length < windowSec * PCM_RATE) return
 
       const all = concatPcm(parts)
       let quietest = Infinity

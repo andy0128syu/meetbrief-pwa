@@ -15,7 +15,9 @@ import type {
   SpeakerRole,
   TranscriptEntry,
 } from '../types/meeting'
+import { AIServiceError, DEFAULT_GEMINI_MODEL, type GeminiRequestOptions, postGeminiGenerateContent } from './geminiClient'
 import { isOfficialOpenAI, transcribeWithOpenAI } from './openaiTranscription'
+import { splitAudio } from '../utils/audioSplit'
 import { parseModelJson } from '../utils/json'
 import { applyGlossaryCorrections, formatTimecode, generateId, resolveAudioMimeType } from '../utils/format'
 
@@ -68,53 +70,6 @@ export function hasConfiguredAIKey(settings: AISettings): boolean {
 }
 
 const DEFAULT_OPENAI_MODEL = 'gpt-6-luna'
-const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite'
-const GEMINI_FALLBACK_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
-]
-
-async function postGeminiGenerateContent(
-  apiKey: string,
-  preferredModel: string,
-  payload: Record<string, unknown>,
-  label: string
-): Promise<Response> {
-  const candidates = Array.from(
-    new Set([preferredModel || DEFAULT_GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS])
-  )
-  let lastRes: Response | null = null
-  let lastErrText = ''
-
-  for (const model of candidates) {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify(payload),
-      }
-    )
-
-    if (res.ok) return res
-    lastRes = res
-    lastErrText = await res.text()
-    // Only auto-fallback if model is retired / not found (404)
-    if (res.status !== 404) break
-  }
-
-  const status = lastRes?.status ?? 0
-  const waitHint =
-    status === 401
-      ? '（提示：若是剛建立的 AQ. 新金鑰，Google 約需 1 分鐘啟用，請稍候再重試）'
-      : ''
-  throw new Error(`${label} (${status})${waitHint}：${lastErrText.slice(0, 260)}`)
-}
-
 export async function fetchAvailableGeminiModels(apiKey: string): Promise<string[]> {
   const trimmed = apiKey.trim()
   if (!trimmed) throw new Error('請先填入 Gemini API Key')
@@ -377,6 +332,12 @@ function normalizeCategory(cat?: string): QuestionCategory {
 }
 
 const MAX_TRANSCRIPT_PASSES = 20
+const PIECE_SEC = 5 * 60
+// Decoding takes about 230 MB of memory per hour, too much for a tablet beyond ~2 hours
+const MAX_SPLIT_BYTES = 60 * 1024 * 1024
+/** Pieces already transcribed, so trying the same file again only sends what failed. */
+const finishedPieces = new WeakMap<Blob, Set<number>>()
+
 const REFINE_BATCH_CHARS = 6000
 
 /**
@@ -500,9 +461,11 @@ ${before || '（無）'}
           parts: [{ inlineData: { mimeType: 'audio/wav', data: await blobToBase64(audio) } }, { text: prompt }],
         },
       ],
-      generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+      generationConfig: { temperature: 0.1, responseMimeType: 'application/json', maxOutputTokens: 8192 },
     },
-    'Gemini 即時轉譯失敗'
+    '即時轉譯',
+    // The live queue does its own waiting; a stuck request must not block the following audio
+    { rounds: 1, timeoutMs: 45_000 }
   )
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
@@ -560,7 +523,7 @@ export async function transcribeAndAnalyzeAudioFile(params: {
   existingQuestions?: CommitteeQuestion[]
   onProgress?: AudioProgressCallback
   /** Called as soon as the transcript exists, so it survives a failure in the later analysis. */
-  onTranscript: (entries: TranscriptEntry[]) => void
+  onTranscript: (entries: TranscriptEntry[], covered: Array<{ startSec: number; endSec: number }>) => void
 }): Promise<{
   questions: CommitteeQuestion[]
   summaryPatch: Partial<MeetingSummary>
@@ -581,67 +544,147 @@ ${context}
 }`
 
   let transcript: TranscriptEntry[]
+  let covered: Array<{ startSec: number; endSec: number }> | null = null
 
   if (settings.provider === 'gemini') {
     const apiKey = settings.geminiApiKey.trim()
     if (!apiKey) throw new Error('尚未設定 Gemini API Key，請先至「設定與詞庫」填入。')
     const model = settings.geminiModel || DEFAULT_GEMINI_MODEL
 
-    let audioPart: Record<string, unknown>
-    let uploadedFileName: string | null = null
-
-    // Use inline base64 for <= 12 MB, resumable Gemini Files API for larger recordings
-    if (file.size <= 12 * 1024 * 1024) {
-      onProgress?.('編碼音訊檔案...', 25)
-      audioPart = { inlineData: { mimeType, data: await blobToBase64(file) } }
-    } else {
-      const uploaded = await uploadToGeminiFilesAPI(apiKey, file, mimeType, fileName, onProgress)
-      uploadedFileName = uploaded.name
-      audioPart = { fileData: { mimeType, fileUri: uploaded.uri } }
+    const requestOptions: GeminiRequestOptions = {
+      rounds: 5,
+      onWait: (sec) => onProgress?.(`AI 伺服器忙碌，${sec} 秒後自動重試...`, 60),
     }
+    const transcribeAudio = (
+      audioPart: Record<string, unknown>,
+      previous: RawTranscriptEntry[],
+      onPass?: (reachedSec: number) => void
+    ) =>
+      transcribeInPasses(async (resumeFrom) => {
+        const resumeRule =
+          resumeFrom === null
+            ? '請從頭到尾完整轉譯，不要省略或摘要。沒有人說話就回傳空陣列。'
+            : `前段已完成。請只轉譯音檔第 ${resumeFrom} 秒（${formatTimecode(resumeFrom)}）之後的內容直到結尾，timestampSec 仍以整個音檔開頭為 0 計算。`
+        const continuity = previous.length
+          ? `\n【前一段的結尾（僅供銜接與沿用相同的發言人名稱，請勿重複輸出）】\n已出現的發言人：${[...new Set(previous.map((t) => `${t.speaker}(${t.role})`))].join('、')}\n${previous
+              .slice(-8)
+              .map((t) => `${t.speaker}: ${t.text}`)
+              .join('\n')}\n`
+          : ''
+        const res = await postGeminiGenerateContent(
+          apiKey,
+          model,
+          {
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  audioPart,
+                  {
+                    text: `你是台灣資深公共工程／交通／城鄉規劃顧問的審查會議秘書。請聆聽會議錄音（會議名稱：「${meetingTitle}」），辨識不同人聲並輸出逐字稿（繁體中文台灣用語）。\n${resumeRule}\n${continuity}${transcriptRules}`,
+                  },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
+          },
+          '音訊轉譯',
+          requestOptions
+        )
+        const data = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        }
+        return data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+      }, onPass)
 
-    try {
-      onProgress?.('AI 正在轉譯逐字稿並分辨發言人...', 60)
-      const { entries, incomplete } = await transcribeInPasses(
-        async (resumeFrom) => {
-          const resumeRule =
-            resumeFrom === null
-              ? '請從頭到尾完整轉譯，不要省略或摘要。'
-              : `前段已完成。請只轉譯音檔第 ${resumeFrom} 秒（${formatTimecode(resumeFrom)}）之後的內容直到結尾，timestampSec 仍以整個音檔開頭為 0 計算。`
-          const res = await postGeminiGenerateContent(
-            apiKey,
-            model,
-            {
-              contents: [
-                {
-                  role: 'user',
-                  parts: [
-                    audioPart,
-                    {
-                      text: `你是台灣資深公共工程／交通／城鄉規劃顧問的審查會議秘書。請聆聽會議錄音（會議名稱：「${meetingTitle}」），辨識不同人聲並輸出逐字稿（繁體中文台灣用語）。\n${resumeRule}\n${transcriptRules}`,
-                    },
-                  ],
-                },
-              ],
-              generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
-            },
-            'Gemini 音訊轉譯失敗'
-          )
-          const data = (await res.json()) as {
-            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+    onProgress?.('準備音檔...', 10)
+    const pieces = file.size <= MAX_SPLIT_BYTES ? await splitAudio(file, PIECE_SEC) : null
+
+    if (pieces && pieces.length > 1) {
+      // Short requests are far less likely to be refused, and one failure costs minutes instead of the meeting
+      const finished = finishedPieces.get(file) ?? new Set<number>()
+      const entries: RawTranscriptEntry[] = []
+      const missing: string[] = []
+      covered = []
+      let failuresInRow = 0
+      let lastError: unknown
+
+      for (const [i, piece] of pieces.entries()) {
+        if (finished.has(i)) continue
+        const range = `${formatTimecode(piece.startSec)}–${formatTimecode(piece.endSec)}`
+        // The service is down for good; waiting through every remaining piece would not help
+        if (failuresInRow >= 2) {
+          missing.push(range)
+          continue
+        }
+        onProgress?.(`AI 轉譯中：第 ${i + 1}／${pieces.length} 段（${range}）`, 12 + Math.round((i / pieces.length) * 65))
+        try {
+          const part = { inlineData: { mimeType: 'audio/wav', data: await blobToBase64(piece.blob) } }
+          const result = await transcribeAudio(part, entries).catch((err) => {
+            if (err instanceof AIServiceError) throw err
+            // An unreadable reply is usually fine the second time
+            return transcribeAudio(part, entries)
+          })
+          const length = piece.endSec - piece.startSec
+          const lines = result.entries.map((t) => ({
+            ...t,
+            timestampSec: piece.startSec + Math.min(Math.max(0, Number(t.timestampSec) || 0), length),
+          }))
+          failuresInRow = 0
+          if (result.incomplete) {
+            // Not kept, so that trying again transcribes this piece as a whole
+            missing.push(range)
+            continue
           }
-          return data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
-        },
-        (reached) => onProgress?.(`音檔較長，已轉譯到 ${formatTimecode(reached)}，繼續處理後段...`, 65)
-      )
-      if (incomplete) {
-        const last = entries.reduce((max, t) => Math.max(max, Number(t.timestampSec) || 0), 0)
-        warnings.push(`逐字稿只完成到音檔約 ${formatTimecode(last)}，後段請分割音檔後再轉譯。`)
+          entries.push(...lines)
+          covered.push({ startSec: offsetSec + piece.startSec, endSec: offsetSec + piece.endSec })
+          finished.add(i)
+        } catch (err) {
+          if (err instanceof AIServiceError) failuresInRow += 1
+          lastError = err
+          missing.push(range)
+        }
       }
+
+      if (missing.length) {
+        if (finished.size) finishedPieces.set(file, finished)
+        if (!covered.length) {
+          const reason = lastError instanceof Error ? lastError.message : 'AI 回覆不完整'
+          throw new Error(`${reason}。已自動重試並換過其他模型，請幾分鐘後再按一次。`)
+        }
+        warnings.push(
+          `有 ${missing.length} 段尚未轉譯：${missing.join('、')}。其餘已保留；再按一次「AI 完整轉譯」只會補這幾段（請勿先重新整理頁面）。`
+        )
+      } else finishedPieces.delete(file)
       transcript = toTranscriptEntries(entries, offsetSec, glossary, true)
-    } finally {
-      // Best-effort cleanup of temporary uploaded file on Gemini
-      if (uploadedFileName) cleanupGeminiFiles(apiKey, [uploadedFileName])
+    } else {
+      let audioPart: Record<string, unknown>
+      let uploadedFileName: string | null = null
+
+      // Use inline base64 for <= 12 MB, resumable Gemini Files API for larger recordings
+      if (file.size <= 12 * 1024 * 1024) {
+        onProgress?.('編碼音訊檔案...', 25)
+        audioPart = { inlineData: { mimeType, data: await blobToBase64(file) } }
+      } else {
+        const uploaded = await uploadToGeminiFilesAPI(apiKey, file, mimeType, fileName, onProgress)
+        uploadedFileName = uploaded.name
+        audioPart = { fileData: { mimeType, fileUri: uploaded.uri } }
+      }
+
+      try {
+        onProgress?.('AI 正在轉譯逐字稿並分辨發言人...', 60)
+        const { entries, incomplete } = await transcribeAudio(audioPart, [], (reached) =>
+          onProgress?.(`音檔較長，已轉譯到 ${formatTimecode(reached)}，繼續處理後段...`, 65)
+        )
+        if (incomplete) {
+          const last = entries.reduce((max, t) => Math.max(max, Number(t.timestampSec) || 0), 0)
+          warnings.push(`逐字稿只完成到音檔約 ${formatTimecode(last)}，後段請分割音檔後再轉譯。`)
+        }
+        transcript = toTranscriptEntries(entries, offsetSec, glossary, true)
+      } finally {
+        // Best-effort cleanup of temporary uploaded file on Gemini
+        if (uploadedFileName) cleanupGeminiFiles(apiKey, [uploadedFileName])
+      }
     }
   } else {
     // OpenAI-compatible path: speech-to-text -> LLM refinement in batches
@@ -700,7 +743,13 @@ ${context}
   if (!transcript.length) {
     return { questions: [], summaryPatch: {}, warnings: [...warnings, '音檔中沒有辨識到發言內容。'] }
   }
-  params.onTranscript(transcript)
+  // Without known pieces, never claim more than the transcript actually reached
+  params.onTranscript(
+    transcript,
+    covered ?? [
+      { startSec: offsetSec, endSec: transcript.reduce((max, t) => Math.max(max, t.timestampSec), offsetSec) + 1 },
+    ]
+  )
 
   onProgress?.('AI 正在抽取委員意見、回覆草稿與會議重點...', 82)
   try {

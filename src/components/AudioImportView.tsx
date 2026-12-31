@@ -145,17 +145,17 @@ export function AudioImportView({
           setProgressStage(stage)
           setProgressPercent(pct)
         },
-        onTranscript: (entries) => {
+        onTranscript: (entries, covered) => {
           transcriptCount = entries.length
           onUpdateMeeting((prev) => ({
             ...prev,
             durationSec: Math.max(prev.durationSec, seg.offsetSec + seg.durationSec),
             transcript:
               seg.source === 'imported-file'
-                ? [...prev.transcript, ...entries]
+                ? replaceRecordedTranscript(prev.transcript, [], entries)
                 : replaceRecordedTranscript(
                     prev.transcript,
-                    { startSec: seg.offsetSec, endSec: seg.offsetSec + seg.durationSec },
+                    covered.map((r) => ({ ...r, endSec: Math.min(r.endSec, seg.offsetSec + seg.durationSec + 1) })),
                     entries
                   ),
             updatedAt: Date.now(),

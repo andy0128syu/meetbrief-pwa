@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_AI_SETTINGS, DEFAULT_GLOSSARY, migrateGlossaryTerm } from '../src/db/database'
 import { transcribeAndAnalyzeAudioFile } from '../src/services/aiService'
+import { AIServiceError, postGeminiGenerateContent, resetGeminiAvailability } from '../src/services/geminiClient'
 import type { AISettings, TranscriptEntry } from '../src/types/meeting'
 import { applyGlossaryCorrections, formatLocalDate } from '../src/utils/format'
 import { parseModelJson } from '../src/utils/json'
@@ -47,7 +48,10 @@ describe('parseModelJson', () => {
 })
 
 describe('audio transcription', () => {
-  afterEach(() => vi.unstubAllGlobals())
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    resetGeminiAvailability()
+  })
 
   const run = async (replies: Array<string | number>, provider: 'gemini' | 'openai-compatible' = 'gemini', overrides: Partial<AISettings> = {}) => {
     const prompts: string[] = []
@@ -116,6 +120,48 @@ describe('audio transcription', () => {
     expect(JSON.parse(r.prompts[0])).toMatchObject({ model: 'gpt-6-luna' })
     expect(JSON.parse(r.prompts[0]).temperature).toBeUndefined()
     expect(r.transcript[0].text).toBe('修正')
+  })
+})
+
+describe('Gemini availability', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+    resetGeminiAvailability()
+  })
+  const stub = (reply: (model: string) => number | Error) => {
+    const used: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => {
+      const model = /models\/(.+):/.exec(url)![1]
+      used.push(model)
+      const next = reply(model)
+      if (next instanceof Error) throw next
+      return new Response('{}', { status: next })
+    })
+    return used
+  }
+  const lite = 'gemini-3.5-flash-lite'
+
+  it('moves to another model on 503 and avoids the busy one for a while', async () => {
+    const used = stub((m) => (m === lite ? 503 : 200))
+    await postGeminiGenerateContent('k', lite, {}, 'x')
+    await postGeminiGenerateContent('k', lite, {}, 'x')
+    expect(used).toEqual([lite, 'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite'])
+  })
+
+  it('waits and tries again when every model is busy', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    stub(() => (++calls <= 4 ? 503 : 200))
+    const pending = postGeminiGenerateContent('k', lite, {}, 'x')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect((await pending).ok).toBe(true)
+  })
+
+  it('does not retry a rejected key', async () => {
+    const used = stub(() => 403)
+    await expect(postGeminiGenerateContent('k', lite, {}, 'x')).rejects.toBeInstanceOf(AIServiceError)
+    expect(used).toHaveLength(1)
   })
 })
 

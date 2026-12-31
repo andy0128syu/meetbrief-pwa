@@ -226,7 +226,7 @@ export default function App() {
   const recordingSpeaker = getSpeaker(recordingMeeting)
 
   const liveAIReady = settings.liveAI && settings.provider === 'gemini' && Boolean(settings.geminiApiKey.trim())
-  const [liveStatus, setLiveStatus] = useState<LiveStatus>({ busy: false, doneSec: null, error: '' })
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>({ busy: false, doneSec: null, queuedSec: 0, error: '' })
   const speakerMarksRef = useRef<SpeakerMark[]>([])
 
   const processLiveJob = async (job: LiveJob) => {

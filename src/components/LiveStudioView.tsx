@@ -752,7 +752,7 @@ export function LiveStudioView({
             <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
               {liveAI
                 ? liveStatus.doneSec !== null
-                  ? `AI 已轉譯到 ${formatTimecode(liveStatus.doneSec)}`
+                  ? `AI 已轉譯到 ${formatTimecode(liveStatus.doneSec)}${liveStatus.queuedSec > 60 ? `，還有約 ${Math.ceil(liveStatus.queuedSec / 60)} 分鐘補轉中` : ''}`
                   : 'AI 即時轉譯已開啟，約 1 分鐘後出現第一段'
                 : recorder.speechSupported
                   ? '瀏覽器字幕（僅供參考）'

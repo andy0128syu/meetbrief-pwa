@@ -260,7 +260,7 @@ export function UserManualModal({ onClose, onOpenInstallModal }: UserManualModal
             <ul>
               <li><strong>金鑰是 <code>AQ.</code> 開頭正常嗎？</strong> 正常！此為 2026 新版 Gemini Auth Key，直接複製貼上即可；若剛建好遇 401 請等 1 分鐘再試。</li>
               <li><strong>遇到 404 模型錯誤？</strong> 本程式已預設使用 <code>gemini-3.5-flash-lite</code> 並內建 404 自動備援，也可至「設定與詞庫」點「偵測可用模型」。</li>
-              <li><strong>遇到 429 錯誤？</strong> 超過免費版每分鐘上限，等待 30～60 秒再試即可（絕不收費）。</li>
+              <li><strong>遇到 503 或 429？</strong> 503 是 Google 伺服器忙碌，429 是用量達上限。App 會自動換模型並重試；若長音檔仍有幾段失敗，再按一次「AI 完整轉譯」只會補那幾段。</li>
               <li><strong>無免費即時字幕或未見新版功能？</strong> 無免費字幕時系統仍持續完整錄音，錄完用 AI 轉譯即可；PWA 更新請關閉重開或重整 1～2 次。</li>
             </ul>
           </div>

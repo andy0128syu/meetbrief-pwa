@@ -232,7 +232,7 @@ export function SettingsGlossaryView({
             {settings.provider === 'gemini' ? (
               <>
                 <div className="field">
-                  <label htmlFor="gemini-model">Gemini 模型（遇到 404 會自動切換備援模型）</label>
+                  <label htmlFor="gemini-model">Gemini 模型（忙碌、額度用盡或停用時會自動切換其他模型）</label>
                   <select
                     id="gemini-model"
                     value={settings.geminiModel}
